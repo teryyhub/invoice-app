@@ -1,6 +1,7 @@
 // src/pages/InvoiceView.jsx
 // Redesigned Invoice View with multi-page PDF export (allowTaint: false + useCORS: true),
-// safe Android cache+Share export, accurate ACKO resolution, and full cache invalidation.
+// safe Android cache+Share export, accurate ACKO resolution, admin-editable add-on pricing,
+// and full cache invalidation.
 import { useState, useRef, useEffect } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -24,10 +25,11 @@ import { VendorProfile } from "@/api/vendorProfiles";
 import { useAuth } from "@/lib/AuthContext";
 import {
   ACKO_ID,
-  AVAILABLE_ADDONS,
   calculateAckoPlan,
   compileAddonsFromIds,
+  getConfiguredAddons,
   resolveInvoiceAddons,
+  syncAddonPricingFromRemote,
 } from "@/lib/addons";
 import { formatINR, sanitizeFileName, toNumber } from "@/lib/domain/gst";
 import { exportFile, isShareCancelled } from "@/lib/domain/exports";
@@ -63,6 +65,17 @@ export default function InvoiceView() {
   const [emiOpen, setEmiOpen] = useState(false);
   const [emiTenure, setEmiTenure] = useState("12");
   const [emiBaseLoan, setEmiBaseLoan] = useState("");
+  const [availableAddons, setAvailableAddons] = useState(() => getConfiguredAddons());
+
+  useEffect(() => {
+    let active = true;
+    syncAddonPricingFromRemote().then((fresh) => {
+      if (active) setAvailableAddons(fresh);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const updateZoom = () => {
@@ -85,7 +98,6 @@ export default function InvoiceView() {
   } = useQuery({
     queryKey: ["invoice", id],
     queryFn: async () => {
-      // Check in-memory list cache first -> 0 Postgres egress when navigating from list!
       const cachedList = queryClient.getQueryData(["invoices", user?.id]);
       const fromList = Array.isArray(cachedList) ? cachedList.find((r) => r.id === id) : null;
       if (fromList && (fromList.vendor_address !== undefined || fromList.vendor_stamp_url !== undefined)) {
@@ -100,7 +112,6 @@ export default function InvoiceView() {
   const { data: vendor } = useQuery({
     queryKey: ["vendor-profile", invoice?.vendor_id],
     queryFn: async () => {
-      // Resolve vendor from cached list first -> 0 extra Postgres request!
       const cachedVendors = queryClient.getQueryData(["vendor-profiles", user?.id]);
       if (Array.isArray(cachedVendors)) {
         const hit = cachedVendors.find((v) => v.id === invoice.vendor_id);
@@ -141,6 +152,7 @@ export default function InvoiceView() {
   const activeAddonsTotal = activeAddons.reduce((s, a) => s + toNumber(a.amount, 0), 0);
 
   const openEditAddons = () => {
+    setAvailableAddons(getConfiguredAddons());
     setEditAddonIds(resolvedAddons.ids);
     setEditOpen(true);
   };
@@ -148,8 +160,10 @@ export default function InvoiceView() {
   const openEmiModal = () => {
     const t = Math.min(MAX_EMI_TENURE, Math.max(1, Math.round(toNumber(invoice?.tenure, 12))));
     setEmiTenure(String(t));
-    // Always keep base loan clear (excl. add-ons) to prevent double-counting
-    const rawLoan = toNumber(invoice?.loan_amount, 0);
+    const rawLoan = toNumber(
+      invoice?.loan_amount ?? invoice?.net_loan_amount ?? invoice?.loan_amt,
+      0
+    );
     setEmiBaseLoan(rawLoan > 0 ? String(rawLoan) : String(Math.max(0, productPrice)));
     setEmiOpen(true);
   };
@@ -182,8 +196,6 @@ export default function InvoiceView() {
       }
     }
 
-    // Clone into a fresh, unscaled 794px offscreen stage so html2canvas NEVER inherits
-    // the preview wrapper's CSS transform: scale(...) (which caused squished/overlapping text).
     const host = document.createElement("div");
     host.style.position = "fixed";
     host.style.left = "-12000px";
@@ -200,7 +212,6 @@ export default function InvoiceView() {
     clone.style.maxWidth = "794px";
     clone.style.margin = "0";
     clone.style.boxSizing = "border-box";
-    // Compensate html2canvas 1.4.1 inline-block pill baseline offset so exported badges center cleanly
     clone.querySelectorAll("[data-export-pill]").forEach((el) => {
       el.style.paddingTop = "1px";
       el.style.paddingBottom = "7px";
@@ -223,7 +234,6 @@ export default function InvoiceView() {
         )
       );
 
-      // Give browser one layout tick at exact 794px
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
       return await html2canvas(clone, {
@@ -259,7 +269,6 @@ export default function InvoiceView() {
       pdf.addImage(imgData, "PNG", 0, position, pageW, imgH);
       heightLeft -= pageH;
 
-      // Multi-page loop prevents silent bottom truncation for tall invoices
       while (heightLeft > 1) {
         position = heightLeft - imgH;
         pdf.addPage();
@@ -351,7 +360,6 @@ export default function InvoiceView() {
 
   return (
     <div className="min-h-dvh flex flex-col bg-transparent text-foreground">
-      {/* Floating Glass Action Bar */}
       <header className="sticky top-0 z-30 px-3 sm:px-6 pt-3 pt-safe">
         <div className="mx-auto max-w-6xl rounded-2xl surface-glass overflow-hidden shadow-card">
           <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 sm:px-4">
@@ -390,7 +398,6 @@ export default function InvoiceView() {
             </div>
           </div>
 
-          {/* Zoom & Stamp Scale Strip */}
           <div className="border-t border-border/60 bg-muted/40 px-4 py-1.5">
             <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
               <div className="flex items-center gap-2">
@@ -421,7 +428,6 @@ export default function InvoiceView() {
         </div>
       </header>
 
-      {/* Preview Canvas */}
       <main className="relative flex-1 overflow-auto p-4 sm:p-8 flex justify-center pb-safe dot-grid">
         <div
           className="origin-top shadow-elevated rounded-xl overflow-hidden bg-white ring-1 ring-border/50"
@@ -442,7 +448,6 @@ export default function InvoiceView() {
         </div>
       </main>
 
-      {/* Edit Add-ons Dialog */}
       <Dialog open={editOpen} onOpenChange={setEditOpen}>
         <DialogContent>
           <DialogHeader>
@@ -466,7 +471,7 @@ export default function InvoiceView() {
               <span className="font-mono text-xs font-bold text-primary">{ackoPlan ? formatINR(ackoPlan.amount) : "N/A"}</span>
             </label>
 
-            {AVAILABLE_ADDONS.map((addon) => {
+            {availableAddons.map((addon) => {
               const checked = editAddonIds.includes(addon.id);
               return (
                 <label key={addon.id} className={`flex items-center justify-between rounded-xl border p-3 cursor-pointer ${checked ? "border-primary bg-primary/5" : "border-border"}`}>
@@ -505,7 +510,6 @@ export default function InvoiceView() {
         </DialogContent>
       </Dialog>
 
-      {/* Open in EMI Calculator Dialog (no double counting!) */}
       <Dialog open={emiOpen} onOpenChange={setEmiOpen}>
         <DialogContent>
           <DialogHeader>
@@ -553,7 +557,6 @@ export default function InvoiceView() {
         </DialogContent>
       </Dialog>
 
-      {/* Delete Confirmation */}
       <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
         <DialogContent>
           <DialogHeader>

@@ -105,37 +105,37 @@ export function parseSchemeCode(schemeStr) {
 }
 
 /**
- * Generates next sequential invoice number scoped to BOTH month and year (e.g. "Dec26 001").
- * Avoids Dec-2025 colliding with Dec-2026 and avoids UTC midnight month shifts.
+ * Generates next sequential invoice number in `MMM XXX` format (e.g. "DEC 001"),
+ * scoped to the invoice date's month and calendar year.
+ * Normalizes legacy `DEV` prefixes to `DEC` and matches prior `Dec26 001` / `DEC 001` rows.
  */
 export function getNextInvoiceNumber(existingInvoices = [], dateStr = "") {
   const d = parseDateLocal(dateStr) || new Date();
-  const monthAbbr = format(d, "MMM");
-  const yy = format(d, "yy");
-  const prefix = `${monthAbbr}${yy}`; // e.g. "Dec26"
-  const legacyPrefix = monthAbbr.toLowerCase();
+  const rawMonth = format(d, "MMM").toUpperCase();
+  const monthAbbr = rawMonth === "DEV" ? "DEC" : rawMonth;
   const targetYear = d.getFullYear();
 
   let maxSeq = 0;
   for (const inv of existingInvoices || []) {
-    const num = String(inv?.invoice_number || "").trim();
+    const num = String(inv?.invoice_number || "").trim().toUpperCase();
     if (!num) continue;
 
-    // Match new format: "Dec26 001"
-    const mNew = new RegExp(`^${prefix}\\s+(\\d+)$`, "i").exec(num);
-    if (mNew) {
-      maxSeq = Math.max(maxSeq, Number(mNew[1]) || 0);
-      continue;
-    }
-    // Match legacy format only if same year: "Dec 001"
     const invDate = parseDateLocal(inv?.invoice_date || inv?.created_at);
-    if (invDate && invDate.getFullYear() === targetYear) {
-      const mOld = new RegExp(`^${legacyPrefix}\\s+(\\d+)$`, "i").exec(num);
-      if (mOld) maxSeq = Math.max(maxSeq, Number(mOld[1]) || 0);
+    if (invDate && invDate.getFullYear() !== targetYear) continue;
+
+    const match = /^(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|DEV)(?:\d{2})?\s*[-_/]?\s*(\d+)$/.exec(num);
+    if (!match) continue;
+
+    const rowMonth = match[1] === "DEV" ? "DEC" : match[1];
+    if (rowMonth !== monthAbbr) continue;
+
+    const seq = Number.parseInt(match[2], 10);
+    if (Number.isFinite(seq) && seq > maxSeq) {
+      maxSeq = seq;
     }
   }
 
-  return `${prefix} ${String(maxSeq + 1).padStart(3, "0")}`;
+  return `${monthAbbr} ${String(maxSeq + 1).padStart(3, "0")}`;
 }
 
 export function normalizeMobile(mobile) {

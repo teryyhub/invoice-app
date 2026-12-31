@@ -1,5 +1,8 @@
 // src/lib/domain/exports.js
-// Unified safe export helpers for web & Android Capacitor (handles scoped storage + formula injection).
+// Unified safe export helpers for web & Android Capacitor:
+// - preferShare: true  -> Cache + native Share sheet / Web Share API
+// - preferShare: false -> Direct save to device Downloads/Documents (no Share sheet)
+// - CSV export with spreadsheet formula-injection protection + UTF-8 BOM for Excel.
 
 import { Capacitor } from "@capacitor/core";
 import { Directory, Filesystem } from "@capacitor/filesystem";
@@ -34,9 +37,17 @@ export function blobToBase64(blob) {
   });
 }
 
+function base64ToBlob(base64, mimeType) {
+  const binStr = atob(base64);
+  const len = binStr.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = binStr.charCodeAt(i);
+  return new Blob([bytes], { type: mimeType });
+}
+
 /**
- * Saves/shares a binary file safely on both Android 11+ (uses Directory.Cache + Share sheet,
- * avoiding blocked WRITE_EXTERNAL_STORAGE / Directory.ExternalStorage) and web browsers.
+ * Saves a binary file directly to device storage (Downloads/Documents) when
+ * preferShare is false, or opens the native Share sheet when preferShare is true.
  */
 export async function exportFile({
   blob,
@@ -50,18 +61,41 @@ export async function exportFile({
 
   if (Capacitor.isNativePlatform()) {
     const data = base64 || (blob ? await blobToBase64(blob) : "");
-    const res = await Filesystem.writeFile({
-      path: safeName,
-      data,
-      directory: Directory.Cache,
-      recursive: true,
-    });
-    await Share.share({
-      title,
-      url: res.uri,
-      dialogTitle: title,
-    });
-    return { mode: "native-share", uri: res.uri };
+
+    if (preferShare) {
+      const res = await Filesystem.writeFile({
+        path: safeName,
+        data,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      await Share.share({
+        title,
+        url: res.uri,
+        dialogTitle: title,
+      });
+      return { mode: "native-share", uri: res.uri };
+    }
+
+    const downloadPath = `Download/invoice-app/${safeName}`;
+    try {
+      const res = await Filesystem.writeFile({
+        path: downloadPath,
+        data,
+        directory: Directory.ExternalStorage,
+        recursive: true,
+      });
+      return { mode: "download", path: downloadPath, uri: res.uri };
+    } catch {
+      const fallbackPath = `invoice-app/${safeName}`;
+      const res = await Filesystem.writeFile({
+        path: fallbackPath,
+        data,
+        directory: Directory.Documents,
+        recursive: true,
+      });
+      return { mode: "download", path: `Documents/${fallbackPath}`, uri: res.uri };
+    }
   }
 
   const finalBlob = blob || base64ToBlob(base64, mimeType);
@@ -80,18 +114,9 @@ export async function exportFile({
   a.rel = "noopener";
   document.body.appendChild(a);
   a.click();
-  document.body.removeChild(a);
-  // Delay revoke so Safari / slow WebViews finish reading the blob
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
   return { mode: "download" };
-}
-
-function base64ToBlob(base64, mimeType) {
-  const binStr = atob(base64);
-  const len = binStr.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = binStr.charCodeAt(i);
-  return new Blob([bytes], { type: mimeType });
 }
 
 export async function exportCsv({ headers, rows, fileName, title = "Export CSV" }) {
@@ -99,7 +124,6 @@ export async function exportCsv({ headers, rows, fileName, title = "Export CSV" 
     headers.map(escapeCsvField).join(","),
     ...rows.map((row) => row.map(escapeCsvField).join(",")),
   ];
-  // UTF-8 BOM ensures ₹ displays correctly in Microsoft Excel on Windows
   const csv = "\uFEFF" + lines.join("\r\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   return exportFile({
@@ -113,5 +137,10 @@ export async function exportCsv({ headers, rows, fileName, title = "Export CSV" 
 export function isShareCancelled(err) {
   if (!err) return false;
   const msg = String(err.message || "").toLowerCase();
-  return err.name === "AbortError" || msg.includes("cancel") || msg.includes("canceled") || msg.includes("cancelled");
+  return (
+    err.name === "AbortError" ||
+    msg.includes("cancel") ||
+    msg.includes("canceled") ||
+    msg.includes("cancelled")
+  );
 }

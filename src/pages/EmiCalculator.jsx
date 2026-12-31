@@ -783,11 +783,11 @@ export default function EmiCalculator() {
                     </li>
                     <li>
                       <strong><u>Keep amount in account before {ordinal(dueBeforeDay)} of every month.</u></strong>{" "}
-                      Otherwise <strong className="underline">Rs.649/-</strong> charges should be paid extra to unlock
+                      Otherwise <strong className="underline">Rs.749/-</strong> charges should be paid extra to unlock
                       the device. And bank may incur charges according to their own policies.<br />
                       <span className="telugu-text font-semibold">
                         <u>ప్రతి నెలా {ordinal(dueBeforeDay)} తేదీకి ముందే ఖాతాలో తగిన మొత్తం ఉంచండి.</u> లేదంటే
-                        పరికరాన్ని అన్‌లాక్ చేయడానికి <u>రూ. 649/-</u> అదనంగా చెల్లించాలి. మరియు బ్యాంక్ నిబంధనల
+                        పరికరాన్ని అన్‌లాక్ చేయడానికి <u>రూ. 749/-</u> అదనంగా చెల్లించాలి. మరియు బ్యాంక్ నిబంధనల
                         ప్రకారం అదనపు ఛార్జీలు పడవచ్చు.
                       </span>
                     </li>
@@ -930,7 +930,7 @@ export default function EmiCalculator() {
                   <p>
                     <strong><u>Important Notice:</u></strong> Ensure funds are deposited before the{" "}
                     <strong>{ordinal(dueBeforeDay)} of every month</strong> to prevent automatic device locking and{" "}
-                    <u>Rs. 649/-</u> unlock penalty charges.
+                    <u>Rs. 749/-</u> unlock penalty charges.
                   </p>
                 </div>
               </div>

@@ -3,6 +3,7 @@
 // - Column-aware line grouping (|)
 // - Multi-column label-row -> value-row pairing (Customer & Product tables)
 // - Page 2 Disbursement Particulars parsing (Product Price & Net Loan Amount)
+// - DO boilerplate scrubbing on vendor name/address
 // - Single-flight pdf.js loading.
 
 import { toNumber } from "@/lib/domain/gst";
@@ -80,6 +81,19 @@ function groupRunsIntoLines(items = []) {
     .filter(Boolean);
 }
 
+export function stripDoBoilerplate(raw) {
+  return String(raw || "")
+    .replace(
+      /\b(?:We\s+hereby\s+request|Please\s+note\s+that\s+this\s+delivery\s+order|CUSTOMER\s+DETAILS|Kindly\s+arrange)\b[\s\S]*$/i,
+      ""
+    )
+    .replace(/\s*\|\s*/g, ", ")
+    .replace(/(?:,\s*){2,}/g, ", ")
+    .replace(/^,\s*|,\s*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export async function extractDataFromFile(file) {
   if (!file) {
     return { status: "error", message: "No file provided.", output: null };
@@ -137,8 +151,68 @@ export async function extractDataFromFile(file) {
 
 function parseMoney(raw) {
   if (raw == null || raw === "") return null;
-  const val = toNumber(String(raw).replace(/,/g, ""), NaN);
-  return Number.isFinite(val) && val >= 0 ? val : null;
+  const cleaned = String(raw)
+    .replace(/[₹,\s]/g, "")
+    .replace(/^(?:INR|RS\.?)/i, "")
+    .trim();
+  if (!cleaned) return null;
+  const direct = Number(cleaned);
+  if (Number.isFinite(direct) && direct >= 0) return direct;
+  const fallback = toNumber(cleaned, NaN);
+  return Number.isFinite(fallback) && fallback >= 0 ? fallback : null;
+}
+
+function extractCurrencyCandidates(text, minValue = 100) {
+  const normalized = String(text || "").replace(/(?:INR|RS\.?|₹)/gi, " ₹ ");
+  const matches = [
+    ...normalized.matchAll(
+      /(?:₹\s*)?(\d{1,2}(?:,\d{2}){1,3}(?:\.\d{1,2})?|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d{3,7}(?:\.\d{1,2})?)/g
+    ),
+  ];
+  return matches
+    .map((m) => ({
+      raw: m[0],
+      value: parseMoney(m[1]),
+      hasCurrencySymbol: /₹/.test(m[0]) || /,/.test(m[1]),
+    }))
+    .filter((x) => x.value != null && x.value >= minValue);
+}
+
+function extractAmountAfterLabel(lineList, labelRegex, minValue = 100) {
+  const idx = lineList.findIndex((l) => labelRegex.test(l));
+  if (idx < 0) return null;
+
+  const labelLine = lineList[idx];
+  const match = labelLine.match(labelRegex);
+  const afterLabel = match ? labelLine.slice(match.index + match[0].length) : labelLine;
+
+  const firstValueCol = afterLabel
+    .replace(/^\s*\([^)]*\)\s*/, "")
+    .split("|")
+    .map((s) => s.trim())
+    .find(Boolean);
+
+  if (firstValueCol) {
+    const colCandidates = extractCurrencyCandidates(firstValueCol, minValue);
+    if (colCandidates.length > 0) {
+      return colCandidates[0].value;
+    }
+  }
+
+  const sameLineCandidates = extractCurrencyCandidates(afterLabel, minValue);
+  if (sameLineCandidates.length > 0) {
+    return sameLineCandidates[0].value;
+  }
+
+  for (let i = idx + 1; i < lineList.length && i <= idx + 3; i++) {
+    const col0 = (lineList[i] || "").split("|")[0] || "";
+    const nextCandidates = extractCurrencyCandidates(col0, minValue);
+    if (nextCandidates.length > 0) {
+      return nextCandidates[0].value;
+    }
+  }
+
+  return null;
 }
 
 function splitCols(line) {
@@ -150,12 +224,7 @@ function splitCols(line) {
 
 function cleanValue(val) {
   if (!val) return null;
-  const out = String(val)
-    .replace(/\s*\|\s*/g, " ")
-    .replace(/(?:,\s*){2,}/g, ", ")
-    .replace(/^,\s*|,\s*$/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const out = stripDoBoilerplate(val);
   if (!out || /^(application\s*id|customer\s*name|mobile|manufacturer|category|model|imei\s*\/?\s*serial\s*number|scheme\s*name|validation|-+)$/i.test(out)) {
     return null;
   }
@@ -179,7 +248,7 @@ function collectValueRows(lines, startIdx, maxRows = 4) {
 function parseDeliveryOrderText(text, lines) {
   const flat = String(text || "").replace(/\s+/g, " ").trim();
 
-  // 1. Vendor code, name, and address
+  // 1. Vendor code, name, and address (stops before DO body boilerplate)
   let vendor_code = null;
   let vendor_name = null;
   let vendor_address = null;
@@ -204,14 +273,22 @@ function parseDeliveryOrderText(text, lines) {
 
     if (codeIdx >= 0) {
       const addrParts = [];
-      for (let i = codeIdx + 1; i < lines.length && i < codeIdx + 6; i++) {
+      for (let i = codeIdx + 1; i < lines.length && i < codeIdx + 8; i++) {
         const line = lines[i].trim();
-        if (!line || /^date\s*:/i.test(line)) break;
+        if (
+          !line ||
+          /^date\s*:/i.test(line) ||
+          /^(?:We\s+hereby\s+request|Please\s+note|CUSTOMER\s+DETAILS)\b/i.test(line)
+        ) {
+          break;
+        }
         const firstCol = splitCols(line)[0] || "";
         if (!vendor_name) {
-          vendor_name = firstCol;
+          vendor_name = cleanValue(firstCol);
         } else {
-          addrParts.push(firstCol);
+          const cleanedPart = cleanValue(firstCol);
+          if (cleanedPart) addrParts.push(cleanedPart);
+          if (/\b(?:We\s+hereby\s+request|Please\s+note)\b/i.test(line)) break;
         }
       }
       vendor_address = cleanValue(addrParts.join(", "));
@@ -223,7 +300,7 @@ function parseDeliveryOrderText(text, lines) {
     if (m) vendor_code = m[1].toUpperCase();
   }
 
-  // 2. Date (handles split "Date: 30-" + "12-2026")
+  // 2. Date (handles split "Date: 31-" + "12-2026")
   let delivery_date = null;
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/(?:DO|Order|Delivery)?\s*Date\s*:\s*(.+)$/i);
@@ -303,7 +380,7 @@ function parseDeliveryOrderText(text, lines) {
     const valRows = collectValueRows(lines, imeiHdrIdx + 1, 2);
     const flatVals = valRows.flat();
     const imeiCandidate = flatVals.find((v) => /\d{12,20}/.test(v.replace(/\s+/g, "")));
-    const schemeCandidate = flatVals.find((v) => /^[A-Z0-9]+[-_][A-Z0-9]+$/i.test(v.trim()));
+    const schemeCandidate = flatVals.find((v) => /^[A-Z0-9]+(?:[-_][A-Z0-9]+)+$/i.test(v.trim()));
 
     if (imeiCandidate) {
       const m = imeiCandidate.match(/(\d{12,20})/);
@@ -319,26 +396,35 @@ function parseDeliveryOrderText(text, lines) {
     if (m) imei_serial = m[1];
   }
   if (!scheme_name) {
-    const m = flat.match(/\b([A-Z]{2,10}_\d{1,4})\b/);
+    const m = flat.match(/\b([A-Z]{2,10}_[A-Z0-9_]{1,36})\b/i);
     if (m) scheme_name = m[1].toUpperCase();
   }
 
   // 7. Page 2 Disbursement Particulars (Product Price & Net Loan Amount)
-  let product_price = null;
-  let loan_amount = null;
+  let product_price = extractAmountAfterLabel(
+    lines,
+    /(?:A\.\s*)?(?:Product\s*Price|Asset\s*Cost|Invoice\s*Value|Total\s*Price)/i,
+    1000
+  );
 
-  const priceIdx = lines.findIndex((l) => /A\.\s*Product\s*Price/i.test(l));
-  if (priceIdx >= 0) {
-    const slice = lines.slice(priceIdx, priceIdx + 3).join(" ");
-    const m = slice.match(/(\d[\d,]*(?:\.\d{1,2})?)/);
-    if (m) product_price = parseMoney(m[1]);
+  let loan_amount = extractAmountAfterLabel(
+    lines,
+    /(?:(?:E\.\s*)?Net\s*Loan\s*(?:Amount|Amt\.?)|Disbursal\s*Amount|Disbursement\s*Amount)/i,
+    1000
+  );
+
+  if (product_price == null) {
+    const pm = flat.match(
+      /(?:A\.\s*)?Product\s*Price(?:\s*\([^)]*\))?\s*(?:\|\s*)?₹?\s*(\d{1,2}(?:,\d{2}){1,3}(?:\.\d{1,2})?|\d{4,7}(?:\.\d{1,2})?)/i
+    );
+    if (pm) product_price = parseMoney(pm[1]);
   }
 
-  const netIdx = lines.findIndex((l) => /E\.\s*Net\s*Loan\s*Amount/i.test(l));
-  if (netIdx >= 0) {
-    const slice = lines.slice(netIdx, netIdx + 3).join(" ");
-    const m = slice.match(/(\d[\d,]*(?:\.\d{1,2})?)/);
-    if (m) loan_amount = parseMoney(m[1]);
+  if (loan_amount == null) {
+    const lm = flat.match(
+      /(?:E\.\s*)?Net\s*Loan\s*(?:Amount|Amt\.?)(?:\s*\([^)]*\))?\s*(?:\|\s*)?₹?\s*(\d{1,2}(?:,\d{2}){1,3}(?:\.\d{1,2})?|\d{4,7}(?:\.\d{1,2})?)/i
+    );
+    if (lm) loan_amount = parseMoney(lm[1]);
   }
 
   return {

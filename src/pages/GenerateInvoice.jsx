@@ -1,7 +1,10 @@
 // src/pages/GenerateInvoice.jsx
 // Redesigned 2-column Create Invoice workspace with exact GST-inclusive math,
-// explicit insurance_eligible persistence, year-aware numbering, and duplicate IMEI / EMI-DO detection.
-import { useState, useMemo, useRef } from "react";
+// explicit insurance_eligible persistence, year-aware MMM XXX numbering,
+// universal A-B scheme tenure calculation, visible Net Loan Amount slot,
+// DO boilerplate scrubbing, admin-editable optional service pricing,
+// and duplicate IMEI / EMI-DO detection.
+import { useState, useMemo, useRef, useEffect } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -21,13 +24,14 @@ import {
 import { Invoice, patchInvoiceInCache } from "@/api/invoices";
 import { VendorProfile } from "@/api/vendorProfiles";
 import { uploadFile } from "@/api/storage";
-import { extractDataFromFile } from "@/api/extractor";
+import { extractDataFromFile, stripDoBoilerplate } from "@/api/extractor";
 import { useAuth } from "@/lib/AuthContext";
 import {
   ACKO_ID,
-  AVAILABLE_ADDONS,
   calculateAckoPlan,
   compileAddonsFromIds,
+  getConfiguredAddons,
+  syncAddonPricingFromRemote,
 } from "@/lib/addons";
 import { formatINR2, splitGstInclusive, toNumber } from "@/lib/domain/gst";
 import { parseDeliveryDate, todayISO } from "@/lib/domain/dates";
@@ -74,12 +78,23 @@ const EMPTY_FORM = () => ({
   insurance_eligible: true,
 });
 
+const VALID_MONTHS = new Set([
+  "JAN",
+  "FEB",
+  "MAR",
+  "APR",
+  "MAY",
+  "JUN",
+  "JUL",
+  "AUG",
+  "SEP",
+  "OCT",
+  "NOV",
+  "DEC",
+]);
+
 function cleanAddress(raw) {
-  return String(raw || "")
-    .replace(/\s*\|\s*/g, ", ")
-    .replace(/(?:,\s*){2,}/g, ", ")
-    .replace(/^,\s*|,\s*$/g, "")
-    .trim();
+  return stripDoBoilerplate(raw);
 }
 
 function normalizeEmiKey(val) {
@@ -89,42 +104,127 @@ function normalizeEmiKey(val) {
     .replace(/\s+/g, "");
 }
 
-function deriveTenureFromScheme(scheme) {
+function normalizeImeiKey(val) {
+  return String(val || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "");
+}
+
+function normalizeInvoiceNumberFormat(raw, fallbackDate) {
+  const cleaned = String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/^DEV\b/, "DEC")
+    .replace(/[_/-]+/g, " ")
+    .replace(/\s+/g, " ");
+
+  const match = cleaned.match(/^([A-Z]{3})\s*(\d{1,4})$/);
+  if (match) {
+    const month = match[1] === "DEV" ? "DEC" : match[1];
+    if (VALID_MONTHS.has(month)) {
+      return `${month} ${match[2].padStart(3, "0")}`;
+    }
+  }
+  return getNextInvoiceNumber([], fallbackDate);
+}
+
+function extractSchemeCodeToken(scheme) {
   const raw = String(scheme || "").trim().toUpperCase();
   if (!raw) return "";
 
-  const fromDomain = parseSchemeCode(raw);
-  if (fromDomain) {
-    const n = Number(fromDomain);
-    if (n >= 1 && n <= MAX_EMI_TENURE) return String(n);
+  const parts = raw.split(/[_-]+/).filter(Boolean);
+  for (const part of parts) {
+    if (/^(?:ABV|BLW|MIN|MAX|SUB|NO)\d*[A-Z0-9]*$/i.test(part)) continue;
+    if (/^\d{2,3}$/.test(part)) return part;
+    if (/^\d{1,2}\/\d+$/.test(part)) return part;
   }
 
-  // Explicit month labels: 6M, 9MO, 12 MONTHS
+  const fromDomain = parseSchemeCode(raw);
+  if (fromDomain) return String(fromDomain);
+  return "";
+}
+
+function validSubtractTenure(a, b) {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  const diff = a - b;
+  if (diff >= 1 && diff <= MAX_EMI_TENURE) return diff;
+  return null;
+}
+
+function parseSchemeParts(scheme) {
+  const raw = String(scheme || "").trim().toUpperCase();
+  if (!raw) return null;
+
+  const pairMatch = raw.match(/(?:^|[_-])(\d{1,2})[_-](\d{1,2})(?:$|[_-])/);
+  if (pairMatch && !/^(?:ABV|BLW|MIN|MAX|SUB|NO)/i.test(raw)) {
+    const a = Number(pairMatch[1]);
+    const b = Number(pairMatch[2]);
+    const tenure = validSubtractTenure(a, b);
+    if (tenure !== null) {
+      return { xy: tenure, z: b, code: `${a}_${b}` };
+    }
+  }
+
+  const token = extractSchemeCodeToken(raw);
+  if (token) {
+    const slashMatch = token.match(/^(\d{1,2})\/(\d{1,2})$/);
+    if (slashMatch) {
+      const a = Number(slashMatch[1]);
+      const b = Number(slashMatch[2]);
+      const tenure = validSubtractTenure(a, b);
+      if (tenure !== null) {
+        return { xy: tenure, z: b, code: token };
+      }
+    }
+
+    if (/^\d{3}$/.test(token)) {
+      const a = Number(token.slice(0, 2));
+      const b = Number(token.slice(2));
+      const tenure = validSubtractTenure(a, b);
+      if (tenure !== null) {
+        return { xy: tenure, z: b, code: token };
+      }
+    }
+
+    if (/^\d{2}$/.test(token)) {
+      const a = Number(token.slice(0, 1));
+      const b = Number(token.slice(1));
+      const tenure = validSubtractTenure(a, b);
+      if (tenure !== null) {
+        return { xy: tenure, z: b, code: token };
+      }
+    }
+  }
+
   const explicitMonths = raw.match(/\b(\d{1,2})\s*(?:M|MO|MOS|MONTHS?)\b/);
   if (explicitMonths) {
-    const n = Number(explicitMonths[1]);
-    if (n >= 1 && n <= MAX_EMI_TENURE) return String(n);
+    const tenure = Number(explicitMonths[1]);
+    if (tenure >= 1 && tenure <= MAX_EMI_TENURE) {
+      return { xy: tenure, z: 0, code: token || raw };
+    }
   }
 
-  // Trailing scheme digits: e.g. OPPO_110 -> 11 (tens), VIVO_81 -> 8
-  const tailMatch = raw.match(/(?:^|[_-])(\d{2,3})$/);
-  if (tailMatch) {
-    const digits = tailMatch[1];
-    const asNum = Number(digits);
-    if (asNum >= 1 && asNum <= MAX_EMI_TENURE) return String(asNum);
+  return null;
+}
 
-    const tens = Number(digits.slice(0, -1));
-    if (tens >= 1 && tens <= MAX_EMI_TENURE) return String(tens);
-  }
+function deriveTenureFromScheme(scheme) {
+  const parts = parseSchemeParts(scheme);
+  return parts ? String(parts.xy) : "";
+}
 
-  // Paired tenure/variant segment: e.g. 12_4 or 8/1
-  const pairMatch = raw.match(/(?:^|[_-])(\d{1,2})[_/]\d+(?:$|[_-])/);
-  if (pairMatch) {
-    const n = Number(pairMatch[1]);
-    if (n >= 1 && n <= MAX_EMI_TENURE) return String(n);
-  }
+function formatSchemeFromTenure(tenure, currentScheme = "") {
+  const xy = Math.round(toNumber(tenure, 0));
+  if (xy < 1 || xy > MAX_EMI_TENURE) return currentScheme;
 
-  return "";
+  const raw = String(currentScheme || "").trim().toUpperCase();
+  const existing = parseSchemeParts(raw);
+  const z = existing ? existing.z : 0;
+  const prefixMatch = raw.match(/^([A-Z]+)[_-]/);
+  const prefix = prefixMatch ? `${prefixMatch[1]}_` : "";
+  const suffixMatch = raw.match(/[_-]((?:ABV|BLW|MIN|MAX|SUB|NO)\d*[A-Z0-9]*)$/i);
+  const suffix = suffixMatch ? `_${suffixMatch[1].toUpperCase()}` : "";
+  return `${prefix}${xy}_${z}${suffix}`;
 }
 
 export default function GenerateInvoice() {
@@ -145,6 +245,17 @@ export default function GenerateInvoice() {
   const [matchedVendor, setMatchedVendor] = useState(null);
   const [vendorHint, setVendorHint] = useState("");
   const [extractedVendorMeta, setExtractedVendorMeta] = useState({ name: "", address: "" });
+  const [availableAddons, setAvailableAddons] = useState(() => getConfiguredAddons());
+
+  useEffect(() => {
+    let active = true;
+    syncAddonPricingFromRemote().then((fresh) => {
+      if (active) setAvailableAddons(fresh);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const { data: vendors = [], isLoading: loadingVendors } = useQuery({
     queryKey: ["vendor-profiles", user?.id],
@@ -184,25 +295,29 @@ export default function GenerateInvoice() {
   const calculatedAcko = useMemo(() => calculateAckoPlan(basePrice), [basePrice]);
 
   const duplicateInvoice = useMemo(() => {
-    const imei = form.imei_serial.trim().toLowerCase();
+    const imei = normalizeImeiKey(form.imei_serial);
     if (imei.length < 5) return null;
-    return invoices.find((inv) => String(inv?.imei_serial || "").trim().toLowerCase() === imei) || null;
+    return (
+      invoices.find((inv) => normalizeImeiKey(inv?.imei_serial) === imei) || null
+    );
   }, [form.imei_serial, invoices]);
 
   const duplicateEmiInvoice = useMemo(() => {
     const key = normalizeEmiKey(form.delivery_order_number);
     if (key.length < 5) return null;
-    return invoices.find((inv) => normalizeEmiKey(inv?.delivery_order_number) === key) || null;
+    return (
+      invoices.find((inv) => normalizeEmiKey(inv?.delivery_order_number) === key) || null
+    );
   }, [form.delivery_order_number, invoices]);
 
-  const previewInvoiceNumber = useMemo(
-    () => getNextInvoiceNumber(invoices, form.invoice_date),
-    [invoices, form.invoice_date]
-  );
+  const previewInvoiceNumber = useMemo(() => {
+    const generated = getNextInvoiceNumber(invoices, form.invoice_date);
+    return normalizeInvoiceNumberFormat(generated, form.invoice_date);
+  }, [invoices, form.invoice_date]);
 
   const selectedAddonItems = useMemo(
     () => compileAddonsFromIds(form.selected_addons, basePrice),
-    [form.selected_addons, basePrice]
+    [form.selected_addons, basePrice, availableAddons]
   );
   const addonsTotal = selectedAddonItems.reduce((s, a) => s + toNumber(a.amount, 0), 0);
 
@@ -249,8 +364,9 @@ export default function GenerateInvoice() {
       const d = result?.output || {};
 
       if (d.imei_serial) {
+        const imeiKey = normalizeImeiKey(d.imei_serial);
         const dupe = invoices.find(
-          (inv) => String(inv?.imei_serial || "").trim().toLowerCase() === String(d.imei_serial).trim().toLowerCase()
+          (inv) => normalizeImeiKey(inv?.imei_serial) === imeiKey
         );
         if (dupe) {
           toast.warning(`Duplicate IMEI detected (existing bill ${dupe.invoice_number}).`);
@@ -288,7 +404,7 @@ export default function GenerateInvoice() {
         const parsedTenure = deriveTenureFromScheme(schemeClean);
         setTenureManuallyEdited(false);
         setExtractedVendorMeta({
-          name: String(d.vendor_name || "").trim(),
+          name: cleanAddress(d.vendor_name),
           address: cleanAddress(d.vendor_address),
         });
 
@@ -342,6 +458,12 @@ export default function GenerateInvoice() {
       );
       return;
     }
+    if (duplicateInvoice) {
+      toast.error(
+        `An invoice (${duplicateInvoice.invoice_number}) already exists for IMEI ${form.imei_serial.trim()}.`
+      );
+      return;
+    }
     if (!form.customer_name.trim()) {
       toast.error("Customer name is required.");
       return;
@@ -363,7 +485,7 @@ export default function GenerateInvoice() {
 
     const compiledAddons = compileAddonsFromIds(form.selected_addons, basePrice);
     const hasAcko = compiledAddons.some((a) => a.id === ACKO_ID);
-    const invoiceNumber = getNextInvoiceNumber(invoices, form.invoice_date);
+    const invoiceNumber = previewInvoiceNumber;
 
     createMutation.mutate({
       payload: {
@@ -380,7 +502,7 @@ export default function GenerateInvoice() {
         mode: form.mode.trim() || "CHOLA",
         product_description: form.product_description.trim(),
         product_model: form.product_model.trim(),
-        imei_serial: form.imei_serial.trim(),
+        imei_serial: normalizeImeiKey(form.imei_serial),
         quantity: 1,
         product_price: gst.grandTotal,
         rate: gst.rate,
@@ -388,7 +510,7 @@ export default function GenerateInvoice() {
         sgst: gst.sgst,
         grand_total: gst.grandTotal,
         delivery_order_url: fileUrl,
-        delivery_order_number: form.delivery_order_number.trim().toUpperCase(),
+        delivery_order_number: normalizeEmiKey(form.delivery_order_number),
         scheme_name: form.scheme_name.trim().toUpperCase(),
         tenure: tenureNum || null,
         loan_amount: loanNum || null,
@@ -410,8 +532,13 @@ export default function GenerateInvoice() {
   };
 
   const handleTenureChange = (e) => {
+    const val = e.target.value;
     setTenureManuallyEdited(true);
-    setField("tenure", e.target.value);
+    setForm((prev) => ({
+      ...prev,
+      tenure: val,
+      scheme_name: val ? formatSchemeFromTenure(val, prev.scheme_name) : prev.scheme_name,
+    }));
   };
 
   return (
@@ -461,7 +588,6 @@ export default function GenerateInvoice() {
         </div>
       )}
 
-      {/* Always visible: DO Upload gate */}
       <SectionCard title="1. Delivery Order PDF">
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
           <label
@@ -515,9 +641,7 @@ export default function GenerateInvoice() {
 
       {formExpanded && (
         <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Form Column */}
           <div className="lg:col-span-8 space-y-5">
-            {/* Step 2: Vendor Selection */}
             <SectionCard title="2. Dealer / Vendor Profile">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="sm:col-span-2 space-y-1.5">
@@ -579,7 +703,6 @@ export default function GenerateInvoice() {
               </div>
             </SectionCard>
 
-            {/* Step 3: Customer & Product */}
             <SectionCard title="3. Customer & Product Details">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
@@ -659,7 +782,7 @@ export default function GenerateInvoice() {
                     id="scheme-name"
                     value={form.scheme_name}
                     onChange={handleSchemeChange}
-                    placeholder="e.g. OPPO_110 or 12_4"
+                    placeholder="e.g. VIVO_205 or 12_4"
                     className="font-mono"
                   />
                 </div>
@@ -675,12 +798,12 @@ export default function GenerateInvoice() {
                     inputMode="numeric"
                     value={form.tenure}
                     onChange={handleTenureChange}
-                    placeholder="e.g. 8, 10, 12"
+                    placeholder="e.g. 8, 10, 12, 15"
                     className="font-mono"
                   />
                 </div>
 
-                <div className="sm:col-span-2 space-y-1.5">
+                <div className="space-y-1.5">
                   <Label htmlFor="prod-price">Product Price (Incl. 18% GST) *</Label>
                   <Input
                     id="prod-price"
@@ -690,15 +813,29 @@ export default function GenerateInvoice() {
                     inputMode="decimal"
                     value={form.product_price}
                     onChange={(e) => setField("product_price", e.target.value)}
-                    placeholder="e.g. 20000"
+                    placeholder="e.g. 38999"
                     className="font-mono"
                     required
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="net-loan-amount">Net Loan Amount (₹)</Label>
+                  <Input
+                    id="net-loan-amount"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    inputMode="decimal"
+                    value={form.loan_amount}
+                    onChange={(e) => setField("loan_amount", e.target.value)}
+                    placeholder="From DO E. Net Loan Amount"
+                    className="font-mono"
                   />
                 </div>
               </div>
             </SectionCard>
 
-            {/* Step 4: Optional Add-ons */}
             <SectionCard title="4. Optional Add-on Plans">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label
@@ -728,7 +865,7 @@ export default function GenerateInvoice() {
                   </div>
                 </label>
 
-                {AVAILABLE_ADDONS.map((addon) => {
+                {availableAddons.map((addon) => {
                   const checked = form.selected_addons.includes(addon.id);
                   return (
                     <label
@@ -758,7 +895,6 @@ export default function GenerateInvoice() {
             </SectionCard>
           </div>
 
-          {/* Sticky Live Invoice & Tax Summary Sidebar */}
           <aside className="lg:col-span-4 lg:sticky lg:top-20 space-y-4">
             <div className="rounded-2xl surface-card shadow-elevated overflow-hidden">
               <div className="hero-sapphire px-5 py-4 flex items-center justify-between">
@@ -837,7 +973,8 @@ export default function GenerateInvoice() {
                   disabled={
                     createMutation.isPending ||
                     vendors.length === 0 ||
-                    Boolean(duplicateEmiInvoice)
+                    Boolean(duplicateEmiInvoice) ||
+                    Boolean(duplicateInvoice)
                   }
                   className="w-full"
                 >
@@ -858,7 +995,6 @@ export default function GenerateInvoice() {
         </form>
       )}
 
-      {/* Loan Details Dialog */}
       <Dialog open={loanDetailsOpen} onOpenChange={setLoanDetailsOpen}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
@@ -889,7 +1025,7 @@ export default function GenerateInvoice() {
                 id="modal-scheme-name"
                 value={form.scheme_name}
                 onChange={handleSchemeChange}
-                placeholder="e.g. OPPO_110 or 12_4"
+                placeholder="e.g. VIVO_205 or 12_4"
                 className="font-mono"
               />
             </div>
@@ -905,7 +1041,7 @@ export default function GenerateInvoice() {
                 inputMode="numeric"
                 value={form.tenure}
                 onChange={handleTenureChange}
-                placeholder="e.g. 8, 10, 12"
+                placeholder="e.g. 8, 10, 12, 15"
                 className="font-mono"
               />
             </div>

@@ -1,8 +1,9 @@
 // src/pages/AdminPanel.jsx
 // Redesigned Admin Console strictly gated on server-verified `isAdmin`,
 // sending Authorization: Bearer to /api/admin-impersonate, moving Portal Accounts here,
-// and enforcing contiguous gap-free incentive slab validation.
-import { useState, useMemo } from "react";
+// enforcing contiguous gap-free incentive slab validation, and managing optional service
+// + ACKO ADLD slab prices.
+import { useState, useMemo, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ShieldCheck,
@@ -16,6 +17,9 @@ import {
   Save,
   Loader2,
   AlertTriangle,
+  Tags,
+  Plus,
+  Trash2,
 } from "lucide-react";
 import { supabase } from "@/api/supabaseClient";
 import { useAuth } from "@/lib/AuthContext";
@@ -25,6 +29,13 @@ import {
   saveSlabConfigLocal,
   validateSlabConfig,
 } from "@/lib/domain/incentives";
+import {
+  ADDON_SETTINGS_KEY,
+  loadPricingBundleLocal,
+  normalizePricingBundle,
+  saveAddonPricingGlobal,
+  savePricingBundleLocal,
+} from "@/lib/addons";
 import { formatDateIN } from "@/lib/domain/dates";
 import { formatINR, toNumber } from "@/lib/domain/gst";
 import AdminPortalUsers from "@/components/admin/AdminPortalUsers";
@@ -58,6 +69,32 @@ export default function AdminPanel() {
   const [generatedLink, setGeneratedLink] = useState("");
   const [slabs, setSlabs] = useState(loadSlabConfig);
   const [savingSlabs, setSavingSlabs] = useState(false);
+
+  const initialBundle = useMemo(() => loadPricingBundleLocal(), []);
+  const [addonPrices, setAddonPrices] = useState(initialBundle.addons);
+  const [ackoBrackets, setAckoBrackets] = useState(initialBundle.ackoBrackets);
+  const [savingAddons, setSavingAddons] = useState(false);
+  const [newAddonName, setNewAddonName] = useState("");
+  const [newAddonAmount, setNewAddonAmount] = useState("");
+
+  useEffect(() => {
+    if (!user || !isAdmin) return;
+    let active = true;
+    supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", ADDON_SETTINGS_KEY)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (!active || error || !data?.value) return;
+        const clean = savePricingBundleLocal(data.value);
+        setAddonPrices(clean.addons);
+        setAckoBrackets(clean.ackoBrackets);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user, isAdmin]);
 
   const {
     data: profiles = [],
@@ -137,7 +174,6 @@ export default function AdminPanel() {
     setSavingSlabs(true);
     try {
       saveSlabConfigLocal(slabs);
-      // Best-effort Supabase persistence when app_settings migration is deployed
       const { error } = await supabase.from("app_settings").upsert({
         key: "incentive_slabs",
         value: slabs,
@@ -151,6 +187,114 @@ export default function AdminPanel() {
       }
     } finally {
       setSavingSlabs(false);
+    }
+  };
+
+  const updateAddonField = (index, field, rawValue) => {
+    setAddonPrices((prev) =>
+      prev.map((row, idx) => {
+        if (idx !== index) return row;
+        if (field === "name") return { ...row, name: rawValue };
+        if (field === "enabled") return { ...row, enabled: Boolean(rawValue) };
+        return { ...row, amount: Math.max(0, toNumber(rawValue, 0)) };
+      })
+    );
+  };
+
+  const updateAckoField = (index, field, rawValue) => {
+    setAckoBrackets((prev) =>
+      prev.map((row, idx) =>
+        idx === index ? { ...row, [field]: Math.max(0, toNumber(rawValue, 0)) } : row
+      )
+    );
+  };
+
+  const handleAddAckoBracket = () => {
+    const last = ackoBrackets[ackoBrackets.length - 1];
+    const nextMin = last ? last.max : 10000;
+    const nextMax = nextMin + 20000;
+    setAckoBrackets((prev) => [...prev, { min: nextMin, max: nextMax, amount: 0 }]);
+  };
+
+  const handleRemoveAckoBracket = (index) => {
+    if (ackoBrackets.length <= 1) {
+      toast.error("Keep at least one ACKO price slab.");
+      return;
+    }
+    setAckoBrackets((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleAddAddon = () => {
+    const name = newAddonName.trim();
+    if (!name) {
+      toast.error("Enter a service name.");
+      return;
+    }
+    const id = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_|_$/g, "");
+    if (!id) {
+      toast.error("Invalid service name.");
+      return;
+    }
+    if (addonPrices.some((a) => a.id === id)) {
+      toast.error("A service with that ID already exists.");
+      return;
+    }
+    setAddonPrices((prev) => [
+      ...prev,
+      {
+        id,
+        name,
+        amount: Math.max(0, toNumber(newAddonAmount, 0)),
+        enabled: true,
+      },
+    ]);
+    setNewAddonName("");
+    setNewAddonAmount("");
+  };
+
+  const handleRemoveAddon = (id) => {
+    setAddonPrices((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const handleSaveAddons = async () => {
+    const invalid = addonPrices.find((a) => !String(a.name || "").trim());
+    if (invalid) {
+      toast.error("Every optional service needs a name.");
+      return;
+    }
+    for (let i = 0; i < ackoBrackets.length; i++) {
+      const b = ackoBrackets[i];
+      if (b.max <= b.min) {
+        toast.error(`ACKO slab #${i + 1}: Max price must be greater than Min price.`);
+        return;
+      }
+      if (i > 0 && b.min !== ackoBrackets[i - 1].max) {
+        toast.error(
+          `ACKO slab #${i + 1}: Min (${b.min}) must equal previous slab Max (${ackoBrackets[i - 1].max}).`
+        );
+        return;
+      }
+    }
+
+    setSavingAddons(true);
+    try {
+      const normalized = normalizePricingBundle({
+        addons: addonPrices,
+        ackoBrackets,
+      });
+      setAddonPrices(normalized.addons);
+      setAckoBrackets(normalized.ackoBrackets);
+      const { error } = await saveAddonPricingGlobal(normalized, user?.id);
+      if (error) {
+        toast.warning("Service & ACKO prices saved locally (apply SQL migration to sync across devices).");
+      } else {
+        toast.success("Service & ACKO prices saved & synced globally.");
+      }
+    } finally {
+      setSavingAddons(false);
     }
   };
 
@@ -169,14 +313,15 @@ export default function AdminPanel() {
       <PageHeader
         eyebrow="Administration"
         title="Admin Console"
-        description="Manage merchant accounts, customer portal credentials, and incentive slab rules."
+        description="Manage merchant accounts, customer portal credentials, service pricing, and incentive slab rules."
         badge={<Badge variant="default"><ShieldCheck className="h-3 w-3" /> Verified Admin</Badge>}
       />
 
-      <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <StatCard label="Registered Accounts" value={profiles.length.toLocaleString("en-IN")} icon={Users} tone="primary" />
         <StatCard label="2FA Enabled" value={profiles.filter((p) => p.tfa_enabled).length.toLocaleString("en-IN")} icon={KeyRound} tone="success" />
         <StatCard label="Disbursal Tiers" value={String(slabs.disbSlabs.length)} icon={Award} tone="info" />
+        <StatCard label="Active Services" value={String(addonPrices.filter((a) => a.enabled).length + 1)} icon={Tags} tone="primary" />
       </div>
 
       <Tabs defaultValue="users">
@@ -184,6 +329,7 @@ export default function AdminPanel() {
           <TabsList>
             <TabsTrigger value="users">Merchants &amp; Invites</TabsTrigger>
             <TabsTrigger value="portal">Customer Portal Accounts</TabsTrigger>
+            <TabsTrigger value="services">Service &amp; ACKO Prices</TabsTrigger>
             <TabsTrigger value="slabs">Incentive Slabs</TabsTrigger>
           </TabsList>
         </div>
@@ -256,6 +402,206 @@ export default function AdminPanel() {
         <TabsContent value="portal">
           <SectionCard title="Customer Portal Accounts" description="Restricted strictly to verified administrators.">
             <AdminPortalUsers />
+          </SectionCard>
+        </TabsContent>
+
+        <TabsContent value="services" className="space-y-4">
+          <SectionCard
+            title="Optional Services & ACKO ADLD Pricing"
+            description="Edit flat add-on rates and product-price-based ACKO ADLD insurance slabs."
+            actions={
+              <div className="flex items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    const defaults = normalizePricingBundle(null);
+                    setAddonPrices(defaults.addons);
+                    setAckoBrackets(defaults.ackoBrackets);
+                  }}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Reset Defaults
+                </Button>
+                <Button size="xs" onClick={handleSaveAddons} disabled={savingAddons}>
+                  {savingAddons ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  Save &amp; Publish
+                </Button>
+              </div>
+            }
+          >
+            <div className="space-y-6">
+              {/* Flat-rate Optional Services */}
+              <div className="space-y-3">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                  Flat-Rate Add-on Plans
+                </h3>
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-muted/50 text-[10px] font-bold uppercase text-muted-foreground">
+                        <th className="p-2 text-left">Service Name</th>
+                        <th className="p-2 text-left">Code</th>
+                        <th className="p-2 text-right">Price (₹)</th>
+                        <th className="p-2 text-center">Active</th>
+                        <th className="p-2 text-right">Remove</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/60">
+                      {addonPrices.map((row, idx) => (
+                        <tr key={row.id}>
+                          <td className="p-2">
+                            <Input
+                              className="h-8 text-xs"
+                              value={row.name}
+                              onChange={(e) => updateAddonField(idx, "name", e.target.value)}
+                            />
+                          </td>
+                          <td className="p-2 font-mono text-[11px] text-muted-foreground">{row.id}</td>
+                          <td className="p-2 w-36">
+                            <Input
+                              className="h-8 text-xs font-mono text-right"
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={row.amount}
+                              onChange={(e) => updateAddonField(idx, "amount", e.target.value)}
+                            />
+                          </td>
+                          <td className="p-2 text-center">
+                            <input
+                              type="checkbox"
+                              checked={row.enabled !== false}
+                              onChange={(e) => updateAddonField(idx, "enabled", e.target.checked)}
+                              className="h-4 w-4 accent-primary cursor-pointer"
+                              aria-label={`Enable ${row.name}`}
+                            />
+                          </td>
+                          <td className="p-2 text-right">
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={() => handleRemoveAddon(row.id)}
+                              aria-label={`Remove ${row.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5 pt-1">
+                  <div className="flex-1 space-y-1">
+                    <label className="text-[11px] font-semibold text-muted-foreground">New Service Name</label>
+                    <Input
+                      value={newAddonName}
+                      onChange={(e) => setNewAddonName(e.target.value)}
+                      placeholder="e.g. Screen Guard Pro"
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                  <div className="w-full sm:w-40 space-y-1">
+                    <label className="text-[11px] font-semibold text-muted-foreground">Price (₹)</label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={newAddonAmount}
+                      onChange={(e) => setNewAddonAmount(e.target.value)}
+                      placeholder="499"
+                      className="h-9 text-xs font-mono"
+                    />
+                  </div>
+                  <Button type="button" variant="outline" size="sm" onClick={handleAddAddon} className="h-9">
+                    <Plus className="h-3.5 w-3.5" /> Add Service
+                  </Button>
+                </div>
+              </div>
+
+              {/* ACKO ADLD Product Price Slabs */}
+              <div className="space-y-2.5 pt-4 border-t border-border/60">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      ACKO ADLD Mobile Insurance Slabs (by Product Price)
+                    </h3>
+                    <p className="text-[11px] text-muted-foreground">
+                      First slab is inclusive of Min (≥ Min and ≤ Max); subsequent slabs are (&gt; Min and ≤ Max).
+                    </p>
+                  </div>
+                  <Button type="button" variant="outline" size="xs" onClick={handleAddAckoBracket}>
+                    <Plus className="h-3.5 w-3.5" /> Add Slab
+                  </Button>
+                </div>
+
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-muted/50 text-[10px] font-bold uppercase text-muted-foreground">
+                        <th className="p-2 text-left w-12">#</th>
+                        <th className="p-2 text-right">Min Price (₹)</th>
+                        <th className="p-2 text-right">Max Price (₹)</th>
+                        <th className="p-2 text-right">ACKO Premium (₹)</th>
+                        <th className="p-2 text-right w-16">Remove</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/60">
+                      {ackoBrackets.map((row, idx) => (
+                        <tr key={`acko-${idx}`}>
+                          <td className="p-2 font-mono text-muted-foreground">{idx + 1}</td>
+                          <td className="p-2">
+                            <Input
+                              className="h-8 text-xs font-mono text-right"
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={row.min}
+                              onChange={(e) => updateAckoField(idx, "min", e.target.value)}
+                            />
+                          </td>
+                          <td className="p-2">
+                            <Input
+                              className="h-8 text-xs font-mono text-right"
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={row.max}
+                              onChange={(e) => updateAckoField(idx, "max", e.target.value)}
+                            />
+                          </td>
+                          <td className="p-2">
+                            <Input
+                              className="h-8 text-xs font-mono text-right font-bold text-primary"
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={row.amount}
+                              onChange={(e) => updateAckoField(idx, "amount", e.target.value)}
+                            />
+                          </td>
+                          <td className="p-2 text-right">
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={() => handleRemoveAckoBracket(idx)}
+                              aria-label={`Remove ACKO slab ${idx + 1}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
           </SectionCard>
         </TabsContent>
 
@@ -340,7 +686,6 @@ export default function AdminPanel() {
         </TabsContent>
       </Tabs>
 
-      {/* Support Impersonation Confirmation Dialog */}
       <Dialog open={Boolean(impersonateTarget)} onOpenChange={(o) => !o && setImpersonateTarget(null)}>
         <DialogContent>
           <DialogHeader>

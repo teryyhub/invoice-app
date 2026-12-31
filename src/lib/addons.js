@@ -1,10 +1,14 @@
 // src/lib/addons.js
-// Single source of truth for add-on catalog, ACKO pricing, and normalization.
+// Single source of truth for add-on catalog, admin-editable pricing overrides,
+// ACKO bracket pricing, and normalization.
 
+import { supabase } from "@/api/supabaseClient";
 import { toNumber } from "./domain/gst";
 
 export const ACKO_ID = "acko_mobile";
 export const ACKO_NAME = "ACKO ADLD MOBILE INSURANCE";
+export const ADDON_PRICING_STORAGE_KEY = "invoice_app_addon_pricing_v1";
+export const ADDON_SETTINGS_KEY = "addon_pricing";
 
 export const AVAILABLE_ADDONS = [
   { id: "one_assist", name: "ONE ASSIST HOME ASSURE", amount: 1099 },
@@ -30,21 +34,153 @@ export const ACKO_BRACKETS = [
 
 const NEGATION_RE = /\b(no|not|none|declined|excluded|without|ineligible|opt[\s-]?out)\b/i;
 
-/**
- * Returns ACKO plan for product prices in [10,000, 200,000], otherwise null.
- * Safely strips currency symbols and commas (e.g. "₹15,000" -> 15000).
- */
-export function calculateAckoPlan(price) {
-  const p = toNumber(price, 0);
-  if (p < 10000 || p > 200000) return null;
-  const hit = ACKO_BRACKETS.find(([lo, hi], i) => (i === 0 ? p >= lo : p > lo) && p <= hi);
-  return hit ? { id: ACKO_ID, name: ACKO_NAME, amount: hit[2] } : null;
+export function getDefaultAckoBrackets() {
+  return ACKO_BRACKETS.map(([min, max, amount]) => ({ min, max, amount }));
+}
+
+function normalizeAckoBrackets(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return getDefaultAckoBrackets();
+  const clean = rows
+    .map((r) => {
+      if (Array.isArray(r) && r.length >= 3) {
+        return {
+          min: Math.max(0, toNumber(r[0], 0)),
+          max: Math.max(0, toNumber(r[1], 0)),
+          amount: Math.max(0, toNumber(r[2], 0)),
+        };
+      }
+      if (r && typeof r === "object") {
+        return {
+          min: Math.max(0, toNumber(r.min, 0)),
+          max: Math.max(0, toNumber(r.max, 0)),
+          amount: Math.max(0, toNumber(r.amount, 0)),
+        };
+      }
+      return null;
+    })
+    .filter((r) => r && r.max > r.min);
+
+  return clean.length > 0 ? clean : getDefaultAckoBrackets();
+}
+
+function normalizeAddonRows(rows) {
+  const defaults = AVAILABLE_ADDONS.map((a) => ({
+    id: a.id,
+    name: a.name,
+    amount: Math.max(0, toNumber(a.amount, 0)),
+    enabled: true,
+  }));
+  if (!Array.isArray(rows) || rows.length === 0) return defaults;
+
+  const byId = new Map();
+  for (const row of rows) {
+    if (!row || !row.id) continue;
+    const id = String(row.id).trim();
+    if (!id) continue;
+    byId.set(id, {
+      id,
+      name: String(row.name || id).trim(),
+      amount: Math.max(0, toNumber(row.amount, 0)),
+      enabled: row.enabled !== false,
+    });
+  }
+  const merged = Array.from(byId.values());
+  return merged.length > 0 ? merged : defaults;
 }
 
 /**
- * Maps any add-on shape (id string, label string, saved object) to canonical id, or null.
- * Guards against circular object references, negated labels, and case differences.
+ * Supports both legacy array storage `[...addons]` and object storage `{ addons, ackoBrackets }`.
  */
+export function normalizePricingBundle(raw) {
+  if (Array.isArray(raw)) {
+    return {
+      addons: normalizeAddonRows(raw),
+      ackoBrackets: getDefaultAckoBrackets(),
+    };
+  }
+  if (raw && typeof raw === "object") {
+    return {
+      addons: normalizeAddonRows(raw.addons),
+      ackoBrackets: normalizeAckoBrackets(raw.ackoBrackets),
+    };
+  }
+  return {
+    addons: normalizeAddonRows(null),
+    ackoBrackets: getDefaultAckoBrackets(),
+  };
+}
+
+export function loadPricingBundleLocal() {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const raw = window.localStorage.getItem(ADDON_PRICING_STORAGE_KEY);
+      if (raw) return normalizePricingBundle(JSON.parse(raw));
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+  return normalizePricingBundle(null);
+}
+
+export function savePricingBundleLocal(bundle) {
+  const clean = normalizePricingBundle(bundle);
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(ADDON_PRICING_STORAGE_KEY, JSON.stringify(clean));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+  return clean;
+}
+
+export function getConfiguredAddons({ includeDisabled = false } = {}) {
+  const { addons } = loadPricingBundleLocal();
+  return includeDisabled ? addons : addons.filter((a) => a.enabled !== false);
+}
+
+export function getConfiguredAckoBrackets() {
+  return loadPricingBundleLocal().ackoBrackets;
+}
+
+export async function syncAddonPricingFromRemote() {
+  try {
+    const { data, error } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", ADDON_SETTINGS_KEY)
+      .maybeSingle();
+    if (error || !data?.value) return getConfiguredAddons();
+    const clean = savePricingBundleLocal(data.value);
+    return clean.addons.filter((a) => a.enabled !== false);
+  } catch {
+    return getConfiguredAddons();
+  }
+}
+
+export async function saveAddonPricingGlobal(bundle, userId) {
+  const clean = savePricingBundleLocal(bundle);
+  const { error } = await supabase.from("app_settings").upsert({
+    key: ADDON_SETTINGS_KEY,
+    value: clean,
+    updated_by: userId || null,
+    updated_at: new Date().toISOString(),
+  });
+  return { clean, error };
+}
+
+/**
+ * Returns ACKO plan for product prices matching configured brackets, otherwise null.
+ */
+export function calculateAckoPlan(price) {
+  const p = toNumber(price, 0);
+  const brackets = getConfiguredAckoBrackets();
+  if (brackets.length === 0) return null;
+
+  const hit = brackets.find((b, i) => (i === 0 ? p >= b.min : p > b.min) && p <= b.max);
+  return hit ? { id: ACKO_ID, name: ACKO_NAME, amount: hit.amount } : null;
+}
+
 export function normalizeAddonId(entry, seen = new WeakSet()) {
   if (entry == null) return null;
   if (typeof entry === "object") {
@@ -67,16 +203,14 @@ export function normalizeAddonId(entry, seen = new WeakSet()) {
   if ((l.includes("acko") || l.includes("adld")) && !NEGATION_RE.test(l)) {
     return ACKO_ID;
   }
-  const hit = AVAILABLE_ADDONS.find(
+
+  const catalog = getConfiguredAddons({ includeDisabled: true });
+  const hit = catalog.find(
     (a) => a.id.toLowerCase() === l || a.name.toLowerCase() === l
   );
   return hit ? hit.id : null;
 }
 
-/**
- * Parses `inv.addons` whether stored as Array or JSON string, preserving enabled entries.
- * Returns normalized objects `{ id, name, amount }` with canonical IDs/names when recognized.
- */
 export function parseAddons(rawAddons, { fallbackProductPrice = 0 } = {}) {
   let raw = rawAddons;
   if (typeof raw === "string") {
@@ -89,6 +223,7 @@ export function parseAddons(rawAddons, { fallbackProductPrice = 0 } = {}) {
   if (!Array.isArray(raw)) return [];
 
   const ackoPlan = fallbackProductPrice > 0 ? calculateAckoPlan(fallbackProductPrice) : null;
+  const catalogList = getConfiguredAddons({ includeDisabled: true });
   const out = [];
 
   for (const entry of raw) {
@@ -108,10 +243,14 @@ export function parseAddons(rawAddons, { fallbackProductPrice = 0 } = {}) {
       }
       continue;
     }
-    const catalog = id ? AVAILABLE_ADDONS.find((a) => a.id === id) : null;
+    const catalog = id ? catalogList.find((a) => a.id === id) : null;
     if (catalog) {
       const savedAmt = typeof entry === "object" ? toNumber(entry.amount ?? entry.price, 0) : 0;
-      out.push({ id: catalog.id, name: catalog.name, amount: savedAmt > 0 ? savedAmt : catalog.amount });
+      out.push({
+        id: catalog.id,
+        name: catalog.name,
+        amount: savedAmt > 0 ? savedAmt : catalog.amount,
+      });
       continue;
     }
     if (typeof entry === "object") {
@@ -139,16 +278,19 @@ export const normalizeAddonList = (list) => {
       return [];
     }
   }
-  return Array.from(new Set((Array.isArray(raw) ? raw : []).map((x) => normalizeAddonId(x)).filter(Boolean)));
+  return Array.from(
+    new Set((Array.isArray(raw) ? raw : []).map((x) => normalizeAddonId(x)).filter(Boolean))
+  );
 };
 
 export function compileAddonsFromIds(ids, productPrice) {
   const acko = calculateAckoPlan(productPrice);
+  const catalogList = getConfiguredAddons({ includeDisabled: true });
   const uniqueIds = Array.from(new Set(Array.isArray(ids) ? ids : []));
   return uniqueIds
     .map((id) => {
       if (id === ACKO_ID) return acko;
-      return AVAILABLE_ADDONS.find((a) => a.id === id) || null;
+      return catalogList.find((a) => a.id === id) || null;
     })
     .filter(Boolean);
 }
@@ -157,10 +299,6 @@ export function getAddonsTotal(rawAddons, opts) {
   return parseAddons(rawAddons, opts).reduce((s, a) => s + toNumber(a.amount, 0), 0);
 }
 
-/**
- * Resolves saved invoice add-ons for InvoiceView/Edit without falsely auto-attaching ACKO
- * on new invoices that explicitly saved `addons: []` or `insurance_eligible: false`.
- */
 export function resolveInvoiceAddons(invoice) {
   if (!invoice) return { ids: [], insuranceEligible: false };
 
@@ -180,7 +318,6 @@ export function resolveInvoiceAddons(invoice) {
   const explicitlyIneligible = invoice.insurance_eligible === false;
   const eligibleUnset = invoice.insurance_eligible === undefined || invoice.insurance_eligible === null;
 
-  // Truly legacy only when addons was never saved at all (null/undefined) AND flag is unset
   const isLegacy = !wasArray && eligibleUnset;
   const priceForAcko = toNumber(invoice.product_price || invoice.product_cost || invoice.mrp || 0, 0);
 
