@@ -1,6 +1,6 @@
 // src/pages/GenerateInvoice.jsx
 // Redesigned 2-column Create Invoice workspace with exact GST-inclusive math,
-// explicit insurance_eligible persistence, year-aware numbering, and duplicate IMEI detection.
+// explicit insurance_eligible persistence, year-aware numbering, and duplicate IMEI / EMI-DO detection.
 import { useState, useMemo, useRef } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -74,6 +74,59 @@ const EMPTY_FORM = () => ({
   insurance_eligible: true,
 });
 
+function cleanAddress(raw) {
+  return String(raw || "")
+    .replace(/\s*\|\s*/g, ", ")
+    .replace(/(?:,\s*){2,}/g, ", ")
+    .replace(/^,\s*|,\s*$/g, "")
+    .trim();
+}
+
+function normalizeEmiKey(val) {
+  return String(val || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "");
+}
+
+function deriveTenureFromScheme(scheme) {
+  const raw = String(scheme || "").trim().toUpperCase();
+  if (!raw) return "";
+
+  const fromDomain = parseSchemeCode(raw);
+  if (fromDomain) {
+    const n = Number(fromDomain);
+    if (n >= 1 && n <= MAX_EMI_TENURE) return String(n);
+  }
+
+  // Explicit month labels: 6M, 9MO, 12 MONTHS
+  const explicitMonths = raw.match(/\b(\d{1,2})\s*(?:M|MO|MOS|MONTHS?)\b/);
+  if (explicitMonths) {
+    const n = Number(explicitMonths[1]);
+    if (n >= 1 && n <= MAX_EMI_TENURE) return String(n);
+  }
+
+  // Trailing scheme digits: e.g. OPPO_110 -> 11 (tens), VIVO_81 -> 8
+  const tailMatch = raw.match(/(?:^|[_-])(\d{2,3})$/);
+  if (tailMatch) {
+    const digits = tailMatch[1];
+    const asNum = Number(digits);
+    if (asNum >= 1 && asNum <= MAX_EMI_TENURE) return String(asNum);
+
+    const tens = Number(digits.slice(0, -1));
+    if (tens >= 1 && tens <= MAX_EMI_TENURE) return String(tens);
+  }
+
+  // Paired tenure/variant segment: e.g. 12_4 or 8/1
+  const pairMatch = raw.match(/(?:^|[_-])(\d{1,2})[_/]\d+(?:$|[_-])/);
+  if (pairMatch) {
+    const n = Number(pairMatch[1]);
+    if (n >= 1 && n <= MAX_EMI_TENURE) return String(n);
+  }
+
+  return "";
+}
+
 export default function GenerateInvoice() {
   const { user } = useAuth();
   const navigate = useNavigate();
@@ -83,6 +136,7 @@ export default function GenerateInvoice() {
   const [form, setForm] = useState(EMPTY_FORM);
   const [formExpanded, setFormExpanded] = useState(false);
   const [loanDetailsOpen, setLoanDetailsOpen] = useState(false);
+  const [tenureManuallyEdited, setTenureManuallyEdited] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [uploadStatus, setUploadStatus] = useState(null);
   const [selectedDoFile, setSelectedDoFile] = useState(null);
@@ -135,6 +189,12 @@ export default function GenerateInvoice() {
     return invoices.find((inv) => String(inv?.imei_serial || "").trim().toLowerCase() === imei) || null;
   }, [form.imei_serial, invoices]);
 
+  const duplicateEmiInvoice = useMemo(() => {
+    const key = normalizeEmiKey(form.delivery_order_number);
+    if (key.length < 5) return null;
+    return invoices.find((inv) => normalizeEmiKey(inv?.delivery_order_number) === key) || null;
+  }, [form.delivery_order_number, invoices]);
+
   const previewInvoiceNumber = useMemo(
     () => getNextInvoiceNumber(invoices, form.invoice_date),
     [invoices, form.invoice_date]
@@ -165,6 +225,7 @@ export default function GenerateInvoice() {
   const resetAll = () => {
     setForm(EMPTY_FORM());
     setFormExpanded(false);
+    setTenureManuallyEdited(false);
     setSelectedDoFile(null);
     setArchiveDoFile(false);
     setFileUrl("");
@@ -189,10 +250,20 @@ export default function GenerateInvoice() {
 
       if (d.imei_serial) {
         const dupe = invoices.find(
-          (inv) => String(inv?.imei_serial || "").trim().toLowerCase() === d.imei_serial.trim().toLowerCase()
+          (inv) => String(inv?.imei_serial || "").trim().toLowerCase() === String(d.imei_serial).trim().toLowerCase()
         );
         if (dupe) {
           toast.warning(`Duplicate IMEI detected (existing bill ${dupe.invoice_number}).`);
+        }
+      }
+
+      const doKey = normalizeEmiKey(d.delivery_order_number);
+      if (doKey.length >= 5) {
+        const dupeDo = invoices.find(
+          (inv) => normalizeEmiKey(inv?.delivery_order_number) === doKey
+        );
+        if (dupeDo) {
+          toast.warning(`Duplicate EMI/DO detected (existing bill ${dupeDo.invoice_number}).`);
         }
       }
 
@@ -213,10 +284,12 @@ export default function GenerateInvoice() {
           setVendorHint(`Vendor code ${code} not found in Vendor Setup. Select a vendor manually below.`);
         }
 
-        const parsedTenure = parseSchemeCode(d.scheme_name) || "";
+        const schemeClean = String(d.scheme_name || "").trim().toUpperCase();
+        const parsedTenure = deriveTenureFromScheme(schemeClean);
+        setTenureManuallyEdited(false);
         setExtractedVendorMeta({
           name: String(d.vendor_name || "").trim(),
-          address: String(d.vendor_address || "").trim(),
+          address: cleanAddress(d.vendor_address),
         });
 
         setForm((prev) => ({
@@ -225,12 +298,12 @@ export default function GenerateInvoice() {
           delivery_order_number: d.delivery_order_number || prev.delivery_order_number,
           customer_name: d.customer_name || prev.customer_name,
           customer_mobile: d.customer_mobile ? normalizeMobile(d.customer_mobile) : prev.customer_mobile,
-          customer_address: d.customer_address || prev.customer_address,
+          customer_address: d.customer_address ? cleanAddress(d.customer_address) : prev.customer_address,
           product_description: [d.manufacturer, d.category].filter(Boolean).join(" ") || prev.product_description,
           product_model: d.model || prev.product_model,
           imei_serial: d.imei_serial || prev.imei_serial,
           product_price: d.product_price != null ? String(d.product_price) : prev.product_price,
-          scheme_name: d.scheme_name || prev.scheme_name,
+          scheme_name: schemeClean || prev.scheme_name,
           tenure: parsedTenure || prev.tenure,
           loan_amount: d.loan_amount != null ? String(d.loan_amount) : prev.loan_amount,
         }));
@@ -261,6 +334,12 @@ export default function GenerateInvoice() {
     e.preventDefault();
     if (!matchedVendor) {
       toast.error("Please select a registered vendor profile.");
+      return;
+    }
+    if (duplicateEmiInvoice) {
+      toast.error(
+        `An invoice (${duplicateEmiInvoice.invoice_number}) already exists for EMI/DO ${form.delivery_order_number.trim()}.`
+      );
       return;
     }
     if (!form.customer_name.trim()) {
@@ -297,7 +376,7 @@ export default function GenerateInvoice() {
         vendor_stamp_url: matchedVendor.stamp_url || "",
         customer_name: form.customer_name.trim(),
         customer_mobile: normalizeMobile(form.customer_mobile),
-        customer_address: form.customer_address.trim(),
+        customer_address: cleanAddress(form.customer_address),
         mode: form.mode.trim() || "CHOLA",
         product_description: form.product_description.trim(),
         product_model: form.product_model.trim(),
@@ -309,7 +388,7 @@ export default function GenerateInvoice() {
         sgst: gst.sgst,
         grand_total: gst.grandTotal,
         delivery_order_url: fileUrl,
-        delivery_order_number: form.delivery_order_number.trim(),
+        delivery_order_number: form.delivery_order_number.trim().toUpperCase(),
         scheme_name: form.scheme_name.trim().toUpperCase(),
         tenure: tenureNum || null,
         loan_amount: loanNum || null,
@@ -318,6 +397,21 @@ export default function GenerateInvoice() {
       },
       fileToArchive: archiveDoFile ? selectedDoFile : null,
     });
+  };
+
+  const handleSchemeChange = (e) => {
+    const val = e.target.value.toUpperCase();
+    const calcTenure = deriveTenureFromScheme(val);
+    setForm((prev) => ({
+      ...prev,
+      scheme_name: val,
+      tenure: calcTenure || (tenureManuallyEdited ? prev.tenure : ""),
+    }));
+  };
+
+  const handleTenureChange = (e) => {
+    setTenureManuallyEdited(true);
+    setField("tenure", e.target.value);
   };
 
   return (
@@ -466,7 +560,14 @@ export default function GenerateInvoice() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label htmlFor="do-number">Application / DO Number</Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="do-number">Application / DO Number</Label>
+                    {duplicateEmiInvoice && (
+                      <Badge variant="warning">
+                        Duplicate of {duplicateEmiInvoice.invoice_number}
+                      </Badge>
+                    )}
+                  </div>
                   <Input
                     id="do-number"
                     value={form.delivery_order_number}
@@ -535,7 +636,7 @@ export default function GenerateInvoice() {
                 </div>
 
                 <div className="sm:col-span-2 space-y-1.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <Label htmlFor="imei-input">IMEI / Serial Number</Label>
                     {duplicateInvoice && (
                       <Badge variant="warning">
@@ -548,6 +649,33 @@ export default function GenerateInvoice() {
                     value={form.imei_serial}
                     onChange={(e) => setField("imei_serial", e.target.value)}
                     placeholder="15-digit IMEI or serial number"
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="scheme-name">Scheme Name</Label>
+                  <Input
+                    id="scheme-name"
+                    value={form.scheme_name}
+                    onChange={handleSchemeChange}
+                    placeholder="e.g. OPPO_110 or 12_4"
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="tenure">Tenure (Months, 1–{MAX_EMI_TENURE})</Label>
+                  <Input
+                    id="tenure"
+                    type="number"
+                    step="1"
+                    min="0"
+                    max={MAX_EMI_TENURE}
+                    inputMode="numeric"
+                    value={form.tenure}
+                    onChange={handleTenureChange}
+                    placeholder="e.g. 8, 10, 12"
                     className="font-mono"
                   />
                 </div>
@@ -706,7 +834,11 @@ export default function GenerateInvoice() {
                 <Button
                   type="submit"
                   size="lg"
-                  disabled={createMutation.isPending || vendors.length === 0}
+                  disabled={
+                    createMutation.isPending ||
+                    vendors.length === 0 ||
+                    Boolean(duplicateEmiInvoice)
+                  }
                   className="w-full"
                 >
                   {createMutation.isPending ? (
@@ -752,35 +884,27 @@ export default function GenerateInvoice() {
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="scheme-name">Scheme Name</Label>
+              <Label htmlFor="modal-scheme-name">Scheme Name</Label>
               <Input
-                id="scheme-name"
+                id="modal-scheme-name"
                 value={form.scheme_name}
-                onChange={(e) => {
-                  const val = e.target.value.toUpperCase();
-                  const autoTenure = parseSchemeCode(val);
-                  setForm((prev) => ({
-                    ...prev,
-                    scheme_name: val,
-                    tenure: autoTenure || prev.tenure,
-                  }));
-                }}
-                placeholder="e.g. VIVO_81 or 12_4"
+                onChange={handleSchemeChange}
+                placeholder="e.g. OPPO_110 or 12_4"
                 className="font-mono"
               />
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="tenure">Tenure (Months, 1–{MAX_EMI_TENURE})</Label>
+              <Label htmlFor="modal-tenure">Tenure (Months, 1–{MAX_EMI_TENURE})</Label>
               <Input
-                id="tenure"
+                id="modal-tenure"
                 type="number"
                 step="1"
                 min="0"
                 max={MAX_EMI_TENURE}
                 inputMode="numeric"
                 value={form.tenure}
-                onChange={(e) => setField("tenure", e.target.value)}
+                onChange={handleTenureChange}
                 placeholder="e.g. 8, 10, 12"
                 className="font-mono"
               />
