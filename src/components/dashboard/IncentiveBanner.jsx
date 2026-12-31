@@ -1,290 +1,160 @@
 // src/components/dashboard/IncentiveBanner.jsx
-import React, { useState, useMemo, useEffect } from "react";
-import { Award, ChevronDown, ChevronUp, TrendingUp, ShieldCheck } from "lucide-react";
+// Compact Executive Sapphire payout banner placed at top of Dashboard.
+import { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import { Award, ArrowRight, Smartphone, Tv, Sparkles } from "lucide-react";
+import {
+  computeIncentivesFromInvoices,
+  loadSlabConfig,
+  SLABS_STORAGE_KEY,
+  SLABS_UPDATED_EVENT,
+} from "@/lib/domain/incentives";
+import { formatINR } from "@/lib/domain/gst";
 
-const STORAGE_KEY = "sfe_incentive_custom_slabs_v2";
+export default function IncentiveBanner({ invoices = [], periodLabel = "Selected Period" }) {
+  const [slabConfig, setSlabConfig] = useState(loadSlabConfig);
 
-const DEFAULT_SLAB_CONFIG = {
-  disbSlabs: [
-    { label: "45 & below", cond: "below", val1: 45, val2: 0, mobileRate: 0, cdRate: 0 },
-    { label: "46 to 65", cond: "range", val1: 46, val2: 65, mobileRate: 20, cdRate: 30 },
-    { label: "66 to 85", cond: "range", val1: 66, val2: 85, mobileRate: 30, cdRate: 40 },
-    { label: "85 to 100", cond: "range", val1: 85, val2: 100, mobileRate: 40, cdRate: 50 },
-    { label: "101 to 130", cond: "range", val1: 101, val2: 130, mobileRate: 65, cdRate: 75 },
-    { label: "131 & Above", cond: "above", val1: 131, val2: 0, mobileRate: 80, cdRate: 90 },
-  ],
-  mobileRpcSlabs: [
-    { label: "900 & below", cond: "below", val1: 900, val2: 0, pct: 0.0 },
-    { label: "901 to 1100", cond: "range", val1: 901, val2: 1100, pct: 1.0 },
-    { label: "1101 to 1300", cond: "range", val1: 1101, val2: 1300, pct: 1.5 },
-    { label: "1301 to 1450", cond: "range", val1: 1301, val2: 1450, pct: 2.5 },
-    { label: "1451 to 1600", cond: "range", val1: 1451, val2: 1600, pct: 4.5 },
-    { label: "1601 to 1700", cond: "range", val1: 1601, val2: 1700, pct: 6.0 },
-    { label: "1701 & above", cond: "above", val1: 1701, val2: 0, pct: 8.0 },
-  ],
-  cdRpcSlabs: [
-    { label: "700 & below", cond: "below", val1: 700, val2: 0, pct: 0.0 },
-    { label: "701 to 900", cond: "range", val1: 701, val2: 900, pct: 1.0 },
-    { label: "901 to 1000", cond: "range", val1: 901, val2: 1000, pct: 2.0 },
-    { label: "1001 to 1100", cond: "range", val1: 1001, val2: 1100, pct: 3.0 },
-    { label: "1101 to 1200", cond: "range", val1: 1101, val2: 1200, pct: 4.5 },
-    { label: "1201 to 1300", cond: "range", val1: 1201, val2: 1300, pct: 6.0 },
-    { label: "1301 & above", cond: "above", val1: 1301, val2: 0, pct: 8.0 },
-  ],
-  addlCsSlabs: [
-    { label: "120% & below", cond: "below", val1: 120, val2: 0, pct: 0.0 },
-    { label: "120.01% - 130%", cond: "range", val1: 120.01, val2: 130, pct: 5.0 },
-    { label: "130.01% - 140%", cond: "range", val1: 130.01, val2: 140, pct: 10.0 },
-    { label: "140.01% - 150%", cond: "range", val1: 140.01, val2: 150, pct: 15.0 },
-    { label: "150.01% - 160%", cond: "range", val1: 150.01, val2: 160, pct: 20.0 },
-    { label: "160.01% & above", cond: "above", val1: 160.01, val2: 0, pct: 30.0 },
-  ],
-};
-
-function matchSlab(value, slabs = []) {
-  if (!Array.isArray(slabs) || slabs.length === 0) return { index: 0, label: "—", mobileRate: 0, cdRate: 0, pct: 0 };
-  for (let i = 0; i < slabs.length; i++) {
-    const s = slabs[i];
-    if (s.cond === "below" && value <= Number(s.val1)) return { index: i, ...s };
-    if (s.cond === "above" && value >= Number(s.val1)) return { index: i, ...s };
-    if (s.cond === "range" && value >= Number(s.val1) && value <= Number(s.val2)) return { index: i, ...s };
-  }
-  return { index: 0, ...slabs[0] };
-}
-
-function isCdProduct(inv) {
-  const cat = String(inv?.category || inv?.product_category || inv?.asset_category || "").toUpperCase();
-  if (cat === "CD" || cat.includes("CONSUMER DURABLE") || cat.includes("APPLIANCE")) return true;
-  const desc = `${inv?.product_description || ""} ${inv?.product_model || ""}`.toUpperCase();
-  return /\b(TV|TELEVISION|AC|AIR CONDITIONER|FRIDGE|REFRIGERATOR|WASHING MACHINE|WM|COOLER|LAPTOP|INVERTER)\b/.test(desc);
-}
-
-export default function IncentiveBanner({ invoices = [], periodLabel = "Current Period" }) {
-  const [showDetails, setShowDetails] = useState(false);
-  const [slabConfig, setSlabConfig] = useState(DEFAULT_SLAB_CONFIG);
-
-  // Load slabs from localStorage (and listen for changes if Admin updates them)
   useEffect(() => {
-    const loadSlabs = () => {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && parsed.disbSlabs) {
-            setSlabConfig(parsed);
-          }
-        }
-      } catch (e) {
-        console.error("Failed to read incentive slabs:", e);
-      }
+    const reload = () => setSlabConfig(loadSlabConfig());
+    const onStorage = (e) => {
+      if (!e.key || e.key === SLABS_STORAGE_KEY) reload();
     };
-    loadSlabs();
-    window.addEventListener("storage", loadSlabs);
-    return () => window.removeEventListener("storage", loadSlabs);
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(SLABS_UPDATED_EVENT, reload);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(SLABS_UPDATED_EVENT, reload);
+    };
   }, []);
 
-  const metrics = useMemo(() => {
-    let mobileCases = 0;
-    let cdCases = 0;
-    let mobileAddonSum = 0;
-    let cdAddonSum = 0;
-    let crossSellCount = 0;
-
-    invoices.forEach((inv) => {
-      const addons = Array.isArray(inv?.addons) ? inv.addons : [];
-      const addonRev = addons.reduce((s, a) => s + (Number(a?.amount) || 0), 0);
-      crossSellCount += addons.length;
-
-      if (isCdProduct(inv)) {
-        cdCases += 1;
-        cdAddonSum += addonRev;
-      } else {
-        mobileCases += 1;
-        mobileAddonSum += addonRev;
-      }
-    });
-
-    const totalDisbursed = mobileCases + cdCases;
-    const disbMatch = matchSlab(totalDisbursed, slabConfig.disbSlabs);
-
-    const mobDisbIncentive = mobileCases * (Number(disbMatch.mobileRate) || 0);
-    const cdDisbIncentive = cdCases * (Number(disbMatch.cdRate) || 0);
-    const totalDisbIncentive = mobDisbIncentive + cdDisbIncentive;
-
-    const mobileRpc = mobileCases > 0 ? mobileAddonSum / mobileCases : 0;
-    const cdRpc = cdCases > 0 ? cdAddonSum / cdCases : 0;
-    const totalRpcValue = mobileAddonSum + cdAddonSum;
-
-    const mobRpcMatch = matchSlab(mobileRpc, slabConfig.mobileRpcSlabs);
-    const cdRpcMatch = matchSlab(cdRpc, slabConfig.cdRpcSlabs);
-
-    const mobCsBaseIncentive = mobileAddonSum * ((Number(mobRpcMatch.pct) || 0) / 100);
-    const cdCsBaseIncentive = cdAddonSum * ((Number(cdRpcMatch.pct) || 0) / 100);
-    const totalCsBaseIncentive = mobCsBaseIncentive + cdCsBaseIncentive;
-
-    const totalCrossSellPct = totalDisbursed > 0 ? (crossSellCount / totalDisbursed) * 100 : 0;
-    const addlCsMatch = matchSlab(totalCrossSellPct, slabConfig.addlCsSlabs);
-
-    const addlCsIncentive = totalCsBaseIncentive * ((Number(addlCsMatch.pct) || 0) / 100);
-    const totalCrossSellIncentive = totalCsBaseIncentive + addlCsIncentive;
-
-    const netTotalIncentive = totalDisbIncentive + totalCrossSellIncentive;
-
-    return {
-      mobileCases,
-      cdCases,
-      totalDisbursed,
-      disbMatch,
-      mobDisbIncentive,
-      cdDisbIncentive,
-      totalDisbIncentive,
-      mobileRpc,
-      cdRpc,
-      totalRpcValue,
-      mobRpcMatch,
-      cdRpcMatch,
-      crossSellCount,
-      totalCrossSellPct,
-      addlCsMatch,
-      totalCsBaseIncentive,
-      addlCsIncentive,
-      totalCrossSellIncentive,
-      netTotalIncentive,
-    };
-  }, [invoices, slabConfig]);
-
-  const fmtINR = (val) =>
-    "₹" +
-    Math.round(Number(val) || 0).toLocaleString("en-IN");
+  const stats = useMemo(
+    () => computeIncentivesFromInvoices(invoices, slabConfig),
+    [invoices, slabConfig]
+  );
 
   return (
-    <div className="rounded-2xl border-2 border-emerald-500/40 bg-gradient-to-r from-emerald-950/20 via-card to-teal-950/20 p-3.5 shadow-lg space-y-3">
-      {/* Top Row: Hero Earned Incentive & Breakdown Pills */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-md shrink-0">
-            <Award className="w-5 h-5" />
+    <section className="hero-sapphire rounded-2xl px-4 py-3.5 sm:px-5 sm:py-4">
+      <div aria-hidden="true" className="pointer-events-none absolute inset-0 dot-grid opacity-15" />
+      <div className="relative flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        {/* Headline Total */}
+        <div className="space-y-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-white/15 border border-white/20 text-sky-200">
+              <Award className="h-3.5 w-3.5" />
+            </span>
+            <span className="eyebrow text-sky-200">
+              Estimated Incentive · {periodLabel}
+            </span>
+            {stats.boosterPct > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 border border-emerald-300/35 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                <Sparkles className="h-2.5 w-2.5" /> +{stats.boosterPct}% CS Booster
+              </span>
+            )}
           </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-500">
-                Incentive Earned ({periodLabel})
-              </span>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-primary/15 text-primary border border-primary/30">
-                Disb Slab: {metrics.disbMatch.label}
-              </span>
-            </div>
-            <div className="flex items-baseline gap-2 mt-0.5">
-              <span className="text-xl sm:text-2xl font-black font-mono text-foreground tracking-tight">
-                {fmtINR(metrics.netTotalIncentive)}
-              </span>
-              <span className="text-[11px] text-muted-foreground font-semibold">
-                ({metrics.totalDisbursed} Cases • {metrics.crossSellCount} Add-ons)
-              </span>
-            </div>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+            <span className="text-2xl sm:text-[28px] font-extrabold tracking-[-0.03em] text-white num leading-tight">
+              {formatINR(Math.round(stats.totalIncentive))}
+            </span>
+            <span className="text-[11px] text-white/75">
+              Disb{" "}
+              <strong className="text-white num">
+                {formatINR(Math.round(stats.totalDisbIncentive))}
+              </strong>
+              {" + "}CS{" "}
+              <strong className="text-white num">
+                {formatINR(Math.round(stats.totalCrossSellIncentive))}
+              </strong>
+            </span>
           </div>
         </div>
 
-        {/* 3 Breakdown Pills (Disbursed, Cross-Sell, Mobile RPC) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 shrink-0">
-          <div className="rounded-xl bg-indigo-500/10 border border-indigo-500/30 px-3 py-1.5">
-            <span className="text-[9px] uppercase font-bold text-indigo-400 block">Disb Incentive</span>
-            <span className="text-xs sm:text-sm font-black font-mono text-foreground">
-              {fmtINR(metrics.totalDisbIncentive)}
-            </span>
-            <span className="text-[9px] text-muted-foreground block">
-              MOBILE: ₹{metrics.disbMatch.mobileRate}/c • CD: ₹{metrics.disbMatch.cdRate}/c
-            </span>
+        {/* Compact Frosted Metric Tiles */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
+          <div className="rounded-xl border border-white/15 bg-white/10 backdrop-blur-md px-2.5 py-1.5">
+            <div className="flex items-center gap-1 text-[9.5px] font-bold uppercase tracking-wider text-sky-200">
+              <Smartphone className="h-2.5 w-2.5" /> Mobile RPC
+            </div>
+            <div className="text-xs font-extrabold text-white num leading-tight mt-0.5">
+              {formatINR(Math.round(stats.mobileRpc))}
+            </div>
+            <div className="text-[9.5px] text-white/75 font-medium num">
+              {stats.activeMobPct}% · {stats.totalAddonRev} Revenue
+            </div>
           </div>
 
-          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-1.5">
-            <span className="text-[9px] uppercase font-bold text-amber-400 block">Cross-Sale Incentive</span>
-            <span className="text-xs sm:text-sm font-black font-mono text-foreground">
-              {fmtINR(metrics.totalCrossSellIncentive)}
-            </span>
-            <span className="text-[9px] text-muted-foreground block">
-              CROSSSELL: {metrics.totalCrossSellPct.toFixed(1)}% (+{metrics.addlCsMatch.pct}%)
-            </span>
+          <div className="rounded-xl border border-white/15 bg-white/10 backdrop-blur-md px-2.5 py-1.5">
+            <div className="flex items-center gap-1 text-[9.5px] font-bold uppercase tracking-wider text-cyan-200">
+              <Tv className="h-2.5 w-2.5" /> CD RPC
+            </div>
+            <div className="text-xs font-extrabold text-white num leading-tight mt-0.5">
+              {formatINR(Math.round(stats.cdRpc))}
+            </div>
+            <div className="text-[9.5px] text-white/75 font-medium num">
+              {stats.activeCdPct}% · {stats.totalCdRev} Revenue
+            </div>
           </div>
 
-          <div className="rounded-xl bg-blue-500/10 border border-blue-500/30 px-3 py-1.5">
-            <span className="text-[9px] uppercase font-bold text-blue-400 block">RPC Incentive</span>
-            <span className="text-xs sm:text-sm font-black font-mono text-foreground">
-              ₹{Math.round(metrics.mobileRpc).toLocaleString("en-IN")}
-            </span>
-            <span className="text-[9px] text-muted-foreground block">
-              Slab: {Number(metrics.mobRpcMatch.pct).toFixed(1)}% ({fmtINR(metrics.totalRpcValue)})
-            </span>
+          <div className="rounded-xl border border-white/15 bg-white/10 backdrop-blur-md px-2.5 py-1.5">
+            <div className="text-[9.5px] font-bold uppercase tracking-wider text-white/75">
+              CS Penetration
+            </div>
+            <div className="text-xs font-extrabold text-white num leading-tight mt-0.5">
+              {stats.totalCrossSellPct.toFixed(1)}%
+            </div>
+            <div className="text-[9.5px] text-white/75 font-medium num">
+              {stats.crossSellCount} / {stats.totalDisbursed}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-white/15 bg-white/10 backdrop-blur-md px-2.5 py-1.5">
+            <div className="text-[9.5px] font-bold uppercase tracking-wider text-emerald-200">
+              Disbursal Tier
+            </div>
+            <div className="text-xs font-extrabold text-white truncate leading-tight mt-0.5">
+              {stats.disbMatch?.label || "—"}
+            </div>
+            <div className="text-[9.5px] text-emerald-200 font-semibold num">
+              ₹{stats.disbMatch?.mobileAmt || 0}/m · ₹{stats.disbMatch?.cdAmt || 0}/cd
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Expandable Slab Breakdown Toggle */}
-      <div className="pt-1 border-t border-border/60 flex items-center justify-between text-[11px]">
-        <div className="flex items-center gap-3 text-muted-foreground flex-wrap">
-          <span>
-            Mobiles: <strong className="text-foreground">{metrics.mobileCases}</strong>
-          </span>
-          <span>•</span>
-          <span>
-            CD: <strong className="text-foreground">{metrics.cdCases}</strong>
-          </span>
-          <span>•</span>
-          <span>
-            Base CS: <strong className="text-foreground">{fmtINR(metrics.totalCsBaseIncentive)}</strong>
-          </span>
-          <span>•</span>
-          <span>
-            Booster: <strong className="text-emerald-500">+{fmtINR(metrics.addlCsIncentive)}</strong>
-          </span>
+      {/* Compact Slab Progress Bar */}
+      <div className="relative mt-2.5 pt-2.5 border-t border-white/15 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center justify-between text-[10.5px] font-medium mb-1">
+            {stats.nextDisbSlab ? (
+              <span className="text-white/80">
+                <strong className="text-white num">{stats.disbRemaining}</strong> more bill
+                {stats.disbRemaining === 1 ? "" : "s"} to unlock{" "}
+                <strong className="text-sky-200">{stats.nextDisbSlab.label}</strong> (₹
+                {stats.nextDisbSlab.mobileAmt}/mob)
+              </span>
+            ) : (
+              <span className="text-emerald-200 font-bold">
+                Top disbursal slab unlocked!
+              </span>
+            )}
+            <span className="text-white/75 num ml-2 shrink-0">
+              {stats.totalDisbursed} bills
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-white/15 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-sky-300 via-cyan-200 to-emerald-300 transition-all duration-500"
+              style={{ width: `${Math.max(stats.totalDisbursed > 0 ? 4 : 0, stats.disbProgress)}%` }}
+            />
+          </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowDetails((prev) => !prev)}
-          className="inline-flex items-center gap-1 text-[11px] font-bold text-primary hover:underline cursor-pointer shrink-0"
+        <Link
+          to="/incentive-calculator"
+          className="inline-flex items-center gap-1 rounded-lg bg-white/15 hover:bg-white/25 border border-white/20 px-2.5 py-1 text-[11px] font-bold text-white transition-colors shrink-0"
         >
-          <span>{showDetails ? "Hide Active Slab Details" : "Active Slab Details"}</span>
-          {showDetails ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-        </button>
+          Simulator <ArrowRight className="h-3 w-3" />
+        </Link>
       </div>
-
-      {showDetails && (
-        <div className="pt-2 border-t border-border/60 text-xs">
-          {/* Active Slab Breakdown */}
-          <div className="rounded-xl border border-border bg-muted/20 p-3 space-y-2">
-            <p className="font-bold text-foreground uppercase tracking-wider text-[10px]">
-              Active Slab Breakdown
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">Disbursement Slab ({metrics.totalDisbursed} cases):</span>
-                <span className="font-semibold text-foreground">
-                  {metrics.disbMatch.label} (M: ₹{metrics.disbMatch.mobileRate} | CD: ₹{metrics.disbMatch.cdRate})
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">Mobile RPC Slab (₹{Math.round(metrics.mobileRpc)}):</span>
-                <span className="font-semibold text-foreground">
-                  {metrics.mobRpcMatch.label} ({metrics.mobRpcMatch.pct}%)
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">CD RPC Slab (₹{Math.round(metrics.cdRpc)}):</span>
-                <span className="font-semibold text-foreground">
-                  {metrics.cdRpcMatch.label} ({metrics.cdRpcMatch.pct}%)
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">CS Booster ({metrics.totalCrossSellPct.toFixed(1)}%):</span>
-                <span className="font-semibold text-emerald-500">
-                  {metrics.addlCsMatch.label} (+{metrics.addlCsMatch.pct}%)
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+    </section>
   );
 }

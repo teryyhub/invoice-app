@@ -1,647 +1,341 @@
 // src/pages/Customers.jsx
-import React, { useState, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { Invoice } from '@/api/invoices';
-import { VendorProfile } from '@/api/vendorProfiles';
-import { useAuth } from '@/lib/AuthContext';
-import { Card, CardContent } from '@/components/ui/card';
-import { Button } from '@/components/ui/button';
+// Redesigned Customers Directory with normalized phone grouping, working "__unknown__" bucket link,
+// accurate period-scoped totals, UTF-8 BOM safe CSV export, and keyboard-accessible navigation.
+import { useState, useMemo, useEffect } from "react";
+import { Link } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Search,
-  Loader2,
   Download,
-  ArrowUpDown,
-  ArrowUp,
-  ArrowDown,
-  SlidersHorizontal,
-  X,
+  RefreshCw,
+  Users,
+  Repeat,
+  IndianRupee,
+  TrendingUp,
   ChevronLeft,
   ChevronRight,
-  Calendar,
-  Users,
-  Database,
-  RotateCw,
-} from 'lucide-react';
-import { format, isValid } from 'date-fns';
-import { toast } from 'sonner';
+  ChevronRight as ArrowIcon,
+} from "lucide-react";
+import { Invoice } from "@/api/invoices";
+import { VendorProfile } from "@/api/vendorProfiles";
+import { useAuth } from "@/lib/AuthContext";
+import { parseAddons } from "@/lib/addons";
+import { formatINR, round2, toNumber } from "@/lib/domain/gst";
+import {
+  endOfLocalDayMs,
+  formatDateIN,
+  getInvoiceTimestamp,
+  startOfLocalDayMs,
+  todayISO,
+} from "@/lib/domain/dates";
+import { getVendorName, normalizeMobile } from "@/lib/domain/vendor";
+import { exportCsv } from "@/lib/domain/exports";
+import { FlowCalendarPicker } from "@/components/shared/FlowCalendarPicker";
+import {
+  PageHeader,
+  StatCard,
+  EmptyState,
+  ErrorState,
+  LoadingScreen,
+} from "@/components/shared/PagePrimitives";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { toast } from "sonner";
 
-const SORT_OPTIONS = [
-  { key: 'totalSpent', label: 'Value', defaultDir: 'desc' },
-  { key: 'totalInvoices', label: 'Invoices', defaultDir: 'desc' },
-  { key: 'lastDate', label: 'Date', defaultDir: 'desc' },
-  { key: 'name', label: 'A–Z', defaultDir: 'asc' },
-];
-
-const PER_PAGE_OPTIONS = [10, 25, 50, 100];
-
-function SortIcon({ active, dir }) {
-  if (!active) return <ArrowUpDown className="w-3 h-3 opacity-30" />;
-  return dir === 'asc' ? <ArrowUp className="w-3 h-3 text-primary" /> : <ArrowDown className="w-3 h-3 text-primary" />;
-}
-
-const EMPTY_DRAFT = {
-  minInvoices: '',
-  minSpent: '',
-  vendorFilter: '',
-  startDate: '',
-  endDate: '',
-  sortKey: 'totalSpent',
-  sortDir: 'desc',
-};
+export const UNKNOWN_MOBILE_SLUG = "__unknown__";
+const PAGE_SIZE = 20;
 
 export default function Customers() {
   const { user } = useAuth();
-  const navigate = useNavigate();
-  const [hasLoaded, setHasLoaded] = useState(false);
-  const [search, setSearch] = useState('');
-  const [showFilters, setShowFilters] = useState(false);
-  const [draft, setDraft] = useState({ ...EMPTY_DRAFT });
-  const [applied, setApplied] = useState({ ...EMPTY_DRAFT });
-
-  // Pagination state
+  const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const [syncingDelta, setSyncingDelta] = useState(false);
+  const [vendorFilter, setVendorFilter] = useState("all");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [sortBy, setSortBy] = useState("spent_desc");
   const [page, setPage] = useState(1);
-  const [perPage, setPerPage] = useState(25);
 
-  // Queries only execute when hasLoaded is true
   const {
     data: invoices = [],
-    isLoading: loadingInvoices,
-    isFetching: fetchingInvoices,
-    refetch: refetchInvoices,
+    isLoading,
+    isFetching,
+    isError,
+    error,
+    refetch,
   } = useQuery({
-    queryKey: ['customers-derived', user?.id],
-    queryFn: () => Invoice.list(99999),
-    enabled: hasLoaded && !!user?.id,
+    queryKey: ["invoices", user?.id],
+    queryFn: () => Invoice.list(10000),
+    enabled: !!user?.id,
     staleTime: Infinity,
-    refetchOnWindowFocus: false,
   });
 
-  const {
-    data: vendors = [],
-    isLoading: loadingVendors,
-    isFetching: fetchingVendors,
-    refetch: refetchVendors,
-  } = useQuery({
-    queryKey: ['vendors', user?.id],
-    queryFn: () => VendorProfile.list(100),
-    enabled: hasLoaded && !!user?.id,
+  const { data: vendors = [] } = useQuery({
+    queryKey: ["vendor-profiles", user?.id],
+    queryFn: () => VendorProfile.list(500),
+    enabled: !!user?.id,
     staleTime: Infinity,
-    refetchOnWindowFocus: false,
   });
 
-  const isLoadingData = (loadingInvoices || loadingVendors) && hasLoaded;
-  const isRefreshing = (fetchingInvoices || fetchingVendors) && !isLoadingData;
+  useEffect(() => {
+    setPage(1);
+  }, [search, vendorFilter, startDate, endDate, sortBy]);
 
-  const handleInitialLoad = () => {
-    setHasLoaded(true);
-  };
+  // Filter invoices FIRST so displayed customer totals strictly match selected vendor & date range
+  const periodInvoices = useMemo(() => {
+    const fromMs = startDate ? startOfLocalDayMs(startDate) : null;
+    const toMs = endDate ? endOfLocalDayMs(endDate) : null;
 
-  const handleRefresh = () => {
-    refetchInvoices();
-    refetchVendors();
-    toast.success("Customer database synced");
-  };
-
-  const vendorLabel = useMemo(() => {
-    const map = {};
-    vendors.forEach((v) => {
-      const isCdap = /^CDAP\d+$/i.test((v.vendor_name || '').trim());
-      map[v.id] = isCdap ? (v.address || v.vendor_name) : v.vendor_name;
+    return invoices.filter((inv) => {
+      if (vendorFilter !== "all" && inv.vendor_id !== vendorFilter) return false;
+      if (fromMs !== null || toMs !== null) {
+        const ts = getInvoiceTimestamp(inv);
+        if (!Number.isFinite(ts)) return false;
+        if (fromMs !== null && ts < fromMs) return false;
+        if (toMs !== null && ts > toMs) return false;
+      }
+      return true;
     });
-    return map;
-  }, [vendors]);
+  }, [invoices, vendorFilter, startDate, endDate]);
 
-  const vendorNameToId = useMemo(() => {
-    const map = {};
-    vendors.forEach((v) => {
-      if (v.vendor_name) map[v.vendor_name.trim().toLowerCase()] = v.id;
-      if (v.address) map[v.address.trim().toLowerCase()] = v.id;
-    });
-    return map;
-  }, [vendors]);
-
-  // Aggregate in memory
   const customers = useMemo(() => {
-    if (!hasLoaded) return [];
     const map = {};
-    invoices.forEach((inv) => {
-      const mobile = inv.customer_mobile || 'Unknown';
-      const invDate = inv.invoice_date || inv.created_at;
+    for (const inv of periodInvoices) {
+      const normalized = normalizeMobile(inv.customer_mobile);
+      const key = normalized || UNKNOWN_MOBILE_SLUG;
+      const ts = getInvoiceTimestamp(inv);
+      const safeTs = Number.isFinite(ts) ? ts : 0;
+      const amt = toNumber(inv.grand_total, 0);
+      const addRev = parseAddons(inv.addons, { fallbackProductPrice: toNumber(inv.product_price, 0) })
+        .reduce((s, a) => s + toNumber(a.amount, 0), 0);
 
-      if (!map[mobile]) {
-        map[mobile] = {
-          id: `cust_${mobile}`,
-          name: inv.customer_name || 'Unknown',
-          mobile,
-          address: inv.customer_address || '—',
+      if (!map[key]) {
+        map[key] = {
+          key,
+          mobile: normalized || "",
+          name: String(inv.customer_name || "Unknown").trim(),
+          address: String(inv.customer_address || "").trim(),
           totalInvoices: 0,
           totalSpent: 0,
-          lastDate: invDate || '',
-          vendorIds: new Set(),
+          addonsRev: 0,
+          lastTs: safeTs,
+          lastDateRaw: inv.invoice_date || inv.created_at || null,
         };
       }
+      const c = map[key];
+      c.totalInvoices += 1;
+      c.totalSpent += amt;
+      c.addonsRev += addRev;
 
-      map[mobile].totalInvoices += 1;
-      map[mobile].totalSpent += Number(inv.grand_total) || 0;
-
-      if (invDate && (!map[mobile].lastDate || new Date(invDate) > new Date(map[mobile].lastDate))) {
-        map[mobile].lastDate = invDate;
+      if (safeTs >= c.lastTs) {
+        c.lastTs = safeTs;
+        c.lastDateRaw = inv.invoice_date || inv.created_at || c.lastDateRaw;
+        if (inv.customer_name?.trim()) c.name = inv.customer_name.trim();
+        if (inv.customer_address?.trim()) c.address = inv.customer_address.trim();
+      } else {
+        if (!c.name && inv.customer_name?.trim()) c.name = inv.customer_name.trim();
+        if (!c.address && inv.customer_address?.trim()) c.address = inv.customer_address.trim();
       }
-
-      if (inv.vendor_id) {
-        map[mobile].vendorIds.add(String(inv.vendor_id));
-      } else if (inv.vendor_name) {
-        const resolvedId = vendorNameToId[inv.vendor_name.trim().toLowerCase()];
-        if (resolvedId) map[mobile].vendorIds.add(String(resolvedId));
-      }
-    });
+    }
     return Object.values(map);
-  }, [invoices, vendorNameToId, hasLoaded]);
-
-  const handleHeaderSort = (key) => {
-    const opt = SORT_OPTIONS.find((o) => o.key === key);
-    const newDir = applied.sortKey === key
-      ? (applied.sortDir === 'asc' ? 'desc' : 'asc')
-      : opt.defaultDir;
-    const next = { ...applied, sortKey: key, sortDir: newDir };
-    setApplied(next);
-    setDraft(next);
-    setPage(1);
-  };
+  }, [periodInvoices]);
 
   const filtered = useMemo(() => {
-    if (!hasLoaded) return [];
-    const q = search.toLowerCase();
-    const minI = parseInt(applied.minInvoices, 10) || 0;
-    const minS = parseFloat(applied.minSpent) || 0;
-    const start = applied.startDate ? new Date(applied.startDate).setHours(0, 0, 0, 0) : null;
-    const end = applied.endDate ? new Date(applied.endDate).setHours(23, 59, 59, 999) : null;
+    const q = search.trim().toLowerCase();
+    const list = q
+      ? customers.filter((c) =>
+          [c.name, c.mobile, c.address].filter(Boolean).join(" ").toLowerCase().includes(q)
+        )
+      : [...customers];
 
-    return customers
-      .filter((c) => {
-        const matchesSearch = c.name?.toLowerCase().includes(q) || c.mobile?.includes(search);
-        const matchesCount = c.totalInvoices >= minI;
-        const matchesSpent = c.totalSpent >= minS;
-        const matchesVendor = !applied.vendorFilter || c.vendorIds.has(String(applied.vendorFilter));
+    list.sort((a, b) => {
+      if (sortBy === "spent_desc") return b.totalSpent - a.totalSpent;
+      if (sortBy === "bills_desc") return b.totalInvoices - a.totalInvoices;
+      if (sortBy === "recent") return (b.lastTs || 0) - (a.lastTs || 0);
+      return a.name.localeCompare(b.name);
+    });
+    return list;
+  }, [customers, search, sortBy]);
 
-        let matchesDate = true;
-        if (start || end) {
-          const cDate = c.lastDate ? new Date(c.lastDate).getTime() : 0;
-          if (start && cDate < start) matchesDate = false;
-          if (end && cDate > end) matchesDate = false;
-        }
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageRows = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
-        return matchesSearch && matchesCount && matchesSpent && matchesVendor && matchesDate;
-      })
-      .sort((a, b) => {
-        const mul = applied.sortDir === 'asc' ? 1 : -1;
-        if (applied.sortKey === 'name') return mul * a.name.localeCompare(b.name);
-        if (applied.sortKey === 'lastDate') {
-          return mul * (new Date(a.lastDate || 0).getTime() - new Date(b.lastDate || 0).getTime());
-        }
-        return mul * (a[applied.sortKey] - b[applied.sortKey]);
+  const summary = useMemo(() => {
+    const totalRev = filtered.reduce((s, c) => s + c.totalSpent, 0);
+    const repeatCount = filtered.filter((c) => c.totalInvoices > 1).length;
+    const totalBills = filtered.reduce((s, c) => s + c.totalInvoices, 0);
+    return { totalRev, repeatCount, avgTicket: totalBills > 0 ? totalRev / totalBills : 0 };
+  }, [filtered]);
+
+  const handleRefresh = async () => {
+    setSyncingDelta(true);
+    try {
+      const [invRows, venRows] = await Promise.all([
+        Invoice.list(10000, { delta: true }),
+        VendorProfile.list(500, { delta: true }),
+      ]);
+      queryClient.setQueryData(["invoices", user?.id], invRows);
+      queryClient.setQueryData(["vendor-profiles", user?.id], venRows);
+      toast.success("Customer directory synced (delta).");
+    } catch {
+      toast.error("Sync failed. Please check your connection.");
+    } finally {
+      setSyncingDelta(false);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    if (filtered.length === 0) {
+      toast.error("No customers to export.");
+      return;
+    }
+    try {
+      await exportCsv({
+        headers: ["Customer Name", "Mobile", "Bills", "Total Spent (INR)", "Add-ons (INR)", "Last Purchase", "Address"],
+        rows: filtered.map((c) => [
+          c.name,
+          c.mobile || "No Mobile",
+          c.totalInvoices,
+          round2(c.totalSpent),
+          round2(c.addonsRev),
+          formatDateIN(c.lastDateRaw, "yyyy-MM-dd", ""),
+          c.address,
+        ]),
+        fileName: `CM_Customers_${todayISO()}.csv`,
+        title: "CM Invoice Customers",
       });
-  }, [customers, search, applied, hasLoaded]);
-
-  const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
-  const paginatedList = useMemo(() => {
-    const startIdx = (page - 1) * perPage;
-    return filtered.slice(startIdx, startIdx + perPage);
-  }, [filtered, page, perPage]);
-
-  const applyFilters = () => {
-    setApplied({ ...draft });
-    setShowFilters(false);
-    setPage(1);
+      toast.success("Customer CSV exported.");
+    } catch (err) {
+      toast.error(err?.message || "CSV export failed.");
+    }
   };
 
-  const clearFilters = () => {
-    const reset = { ...EMPTY_DRAFT };
-    setDraft(reset);
-    setApplied(reset);
-    setSearch('');
-    setPage(1);
-  };
-
-  const activeFilters =
-    (applied.minInvoices ? 1 : 0) +
-    (applied.minSpent ? 1 : 0) +
-    (applied.vendorFilter ? 1 : 0) +
-    (applied.startDate ? 1 : 0) +
-    (applied.endDate ? 1 : 0) +
-    (applied.sortKey !== 'totalSpent' || applied.sortDir !== 'desc' ? 1 : 0);
-
-  const downloadCSV = () => {
-    const header = ['Customer Name', 'Mobile', 'Address', 'Last Active Date', 'Total Invoices', 'Total Spent (₹)', 'Vendors'];
-    const rows = filtered.map((c) => [
-      `"${c.name.replace(/"/g, '""')}"`,
-      c.mobile,
-      `"${c.address.replace(/"/g, '""')}"`,
-      c.lastDate ? format(new Date(c.lastDate), 'yyyy-MM-dd') : '—',
-      c.totalInvoices,
-      c.totalSpent.toFixed(2),
-      `"${[...c.vendorIds].map((vid) => vendorLabel[vid] || vid).join('; ')}"`,
-    ]);
-    const csv = [header, ...rows].map((r) => r.join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `customers_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.success("Customer list exported to CSV");
-  };
+  if (isLoading) return <LoadingScreen label="Loading customers..." />;
+  if (isError) {
+    return (
+      <ErrorState title="Unable to load customers" message={error?.message} onRetry={() => refetch()} />
+    );
+  }
 
   return (
-    <div className="space-y-2 max-w-5xl mx-auto pb-6">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-border/60 pb-1.5">
-        <div>
-          <h1 className="text-xs font-bold tracking-tight text-foreground">Customers Directory</h1>
-        </div>
+    <div className="space-y-3.5 animate-fade-up">
+      <PageHeader
+        eyebrow="Customer Directory"
+        title="Customers"
+        actions={
+          <>
+            <Button variant="outline" size="icon" aria-label="Refresh customers" onClick={handleRefresh} disabled={isFetching || syncingDelta}>
+              <RefreshCw className={`h-4 w-4 ${isFetching || syncingDelta ? "animate-spin" : ""}`} />
+            </Button>
+            <Button variant="outline" size="sm" onClick={handleExportCsv} disabled={filtered.length === 0}>
+              <Download className="h-3.5 w-3.5" /> Export CSV
+            </Button>
+          </>
+        }
+      />
 
-        <div className="flex items-center gap-1 shrink-0">
-          {hasLoaded && (
-            <>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={handleRefresh}
-                disabled={isRefreshing}
-                className="h-7 w-7 p-0 rounded text-muted-foreground hover:text-foreground cursor-pointer"
-                title="Sync database"
-              >
-                <RotateCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
-              </Button>
-              <Button variant="outline" size="sm" onClick={downloadCSV} className="h-7 px-2 text-[13px] font-semibold gap-1 rounded shadow-none">
-                <Download className="w-3 h-3 text-[#004C8F]" />
-                <span>CSV</span>
-              </Button>
-            </>
-          )}
+      {/* Filters */}
+      <div className="rounded-2xl surface-glass p-3.5 sm:p-4 grid grid-cols-1 md:grid-cols-12 gap-3">
+        <div className="relative md:col-span-4">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search name, mobile, address…"
+            className="pl-9"
+          />
+        </div>
+        <div className="md:col-span-3">
+          <FlowCalendarPicker
+            startDate={startDate}
+            endDate={endDate}
+            onChange={(s, e) => {
+              setStartDate(s);
+              setEndDate(e);
+            }}
+            onClear={() => {
+              setStartDate("");
+              setEndDate("");
+            }}
+            placeholder="Purchase date"
+            className="w-full"
+          />
+        </div>
+        <div className="md:col-span-3">
+          <select
+            aria-label="Filter by vendor"
+            value={vendorFilter}
+            onChange={(e) => setVendorFilter(e.target.value)}
+            className="flex h-10 w-full rounded-lg border border-input bg-card px-3 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <option value="all">All Vendors</option>
+            {vendors.map((v) => (
+              <option key={v.id} value={v.id}>{getVendorName(v)}</option>
+            ))}
+          </select>
         </div>
       </div>
 
-      {/* Unloaded State */}
-      {!hasLoaded ? (
-        <Card className="rounded-md border-dashed border-border/80 bg-card/40 shadow-none">
-          <CardContent className="p-8 text-center flex flex-col items-center justify-center space-y-2">
-            <div className="w-8 h-8 rounded-full bg-muted flex items-center justify-center text-muted-foreground">
-              <Users className="w-4 h-4" />
-            </div>
-            <div className="space-y-0.5">
-              <p className="text-[13px] font-bold text-foreground">Customer Database</p>
-              <p className="text-[12px] text-muted-foreground max-w-xs mx-auto">
-              </p>
-            </div>
-            <Button
-              size="sm"
-              onClick={handleInitialLoad}
-              className="h-7 px-3 text-[12px] font-semibold rounded shadow-none mt-1 bg-[#004C8F] text-white"
-            >
-              <Database className="w-3.5 h-3.5" />
-              <span>Load Customer Directory</span>
-            </Button>
-          </CardContent>
-        </Card>
-      ) : isLoadingData ? (
-        <div className="flex flex-col items-center justify-center py-12 space-y-2">
-          <Loader2 className="w-5 h-5 animate-spin text-[#004C8F]" />
-          <p className="text-xs text-muted-foreground font-medium">Aggregating records...</p>
-        </div>
+      {pageRows.length === 0 ? (
+        <EmptyState icon={Users} title="No customers found" description="Adjust your filters or generate invoices first." />
       ) : (
         <>
-          {/* Search + Filter Bar */}
-          <div className="flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
-              <input
-                placeholder="Search name or mobile..."
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value);
-                  setPage(1);
-                }}
-                className="w-full rounded-md border border-border bg-background pl-8 pr-7 py-1 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-[#004C8F] transition-colors"
-              />
-              {search && (
-                <button
-                  onClick={() => {
-                    setSearch('');
-                    setPage(1);
-                  }}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {pageRows.map((c) => {
+              const target = `/customer/${encodeURIComponent(c.key)}`;
+              return (
+                <Link
+                  key={c.key}
+                  to={target}
+                  className="group flex items-center justify-between gap-3 rounded-2xl surface-card surface-card-interactive p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-
-            <Button
-              variant={showFilters ? 'secondary' : 'outline'}
-              size="sm"
-              onClick={() => {
-                setDraft({ ...applied });
-                setShowFilters((v) => !v);
-              }}
-              className="h-7 px-2 text-xs gap-1 shrink-0 rounded shadow-none"
-            >
-              <SlidersHorizontal className="w-3 h-3 text-[#004C8F]" />
-              <span>Filter</span>
-              {activeFilters > 0 && (
-                <span className="bg-[#004C8F] text-white text-[9px] font-bold rounded-full w-3.5 h-3.5 flex items-center justify-center -mr-0.5">
-                  {activeFilters}
-                </span>
-              )}
-            </Button>
-          </div>
-
-          {/* Filter Panel */}
-          {showFilters && (
-            <Card className="rounded-md border-border/80 shadow-2xs bg-muted/40">
-              <CardContent className="p-2.5 space-y-2">
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-                  <div className="space-y-0.5">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Min. Invoices</label>
-                    <input
-                      type="number"
-                      min="0"
-                      placeholder="e.g. 2"
-                      value={draft.minInvoices}
-                      onChange={(e) => setDraft((d) => ({ ...d, minInvoices: e.target.value }))}
-                      className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-[#004C8F]"
-                    />
-                  </div>
-
-                  <div className="space-y-0.5">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Min. Spent (₹)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      placeholder="e.g. 10000"
-                      value={draft.minSpent}
-                      onChange={(e) => setDraft((d) => ({ ...d, minSpent: e.target.value }))}
-                      className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-[#004C8F]"
-                    />
-                  </div>
-
-                  <div className="space-y-0.5">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Date From</label>
-                    <input
-                      type="date"
-                      value={draft.startDate}
-                      onChange={(e) => setDraft((d) => ({ ...d, startDate: e.target.value }))}
-                      className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-[#004C8F]"
-                    />
-                  </div>
-
-                  <div className="space-y-0.5">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Date To</label>
-                    <input
-                      type="date"
-                      value={draft.endDate}
-                      onChange={(e) => setDraft((d) => ({ ...d, endDate: e.target.value }))}
-                      className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-[#004C8F]"
-                    />
-                  </div>
-
-                  <div className="space-y-0.5 col-span-2 sm:col-span-1">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Vendor</label>
-                    <select
-                      value={draft.vendorFilter}
-                      onChange={(e) => setDraft((d) => ({ ...d, vendorFilter: e.target.value }))}
-                      className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-[#004C8F] truncate"
-                    >
-                      <option value="">All</option>
-                      {vendors.map((v) => (
-                        <option key={v.id} value={v.id}>{vendorLabel[v.id] || v.id}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Sort Options */}
-                <div className="space-y-0.5">
-                  <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Sort By</label>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1">
-                    {SORT_OPTIONS.map((opt) => {
-                      const isActive = draft.sortKey === opt.key;
-                      return (
-                        <button
-                          key={opt.key}
-                          type="button"
-                          onClick={() => setDraft((d) => ({
-                            ...d,
-                            sortKey: opt.key,
-                            sortDir: isActive ? (d.sortDir === 'asc' ? 'desc' : 'asc') : opt.defaultDir,
-                          }))}
-                          className={`py-1 px-1.5 rounded text-xs font-semibold border flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                            isActive
-                              ? 'bg-[#004C8F] text-white border-[#004C8F]'
-                              : 'bg-background text-muted-foreground border-border hover:text-foreground'
-                          }`}
-                        >
-                          <span>{opt.label}</span>
-                          {isActive && <SortIcon active dir={draft.sortDir} />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between pt-1.5 border-t border-border/60">
-                  <button
-                    type="button"
-                    onClick={clearFilters}
-                    className="text-xs text-muted-foreground hover:text-destructive transition-colors underline cursor-pointer"
-                  >
-                    Clear all
-                  </button>
-                  <div className="flex gap-1.5">
-                    <Button variant="ghost" size="sm" onClick={() => setShowFilters(false)} className="h-6 px-2 text-xs">
-                      Cancel
-                    </Button>
-                    <Button size="sm" onClick={applyFilters} className="h-6 px-2.5 text-xs font-semibold shadow-none bg-[#004C8F] text-white">
-                      Apply
-                    </Button>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          )}
-
-          {/* Desktop Table View */}
-          <div className="hidden md:block rounded-md border border-border/80 bg-card overflow-hidden shadow-2xs">
-            <table className="w-full text-xs text-left font-mono">
-              <thead className="bg-muted/40 text-muted-foreground text-[11px] uppercase border-b border-border/60 font-bold">
-                <tr>
-                  <th className="px-3 py-1.5 font-sans">
-                    <button className="flex items-center gap-1 hover:text-foreground cursor-pointer" onClick={() => handleHeaderSort('name')}>
-                      Customer <SortIcon active={applied.sortKey === 'name'} dir={applied.sortDir} />
-                    </button>
-                  </th>
-                  <th className="px-3 py-1.5">Mobile</th>
-                  <th className="px-3 py-1.5">
-                    <button className="flex items-center gap-1 hover:text-foreground cursor-pointer" onClick={() => handleHeaderSort('lastDate')}>
-                      Last Date <SortIcon active={applied.sortKey === 'lastDate'} dir={applied.sortDir} />
-                    </button>
-                  </th>
-                  <th className="px-3 py-1.5 text-center font-sans">
-                    <button className="flex items-center gap-1 mx-auto hover:text-foreground cursor-pointer" onClick={() => handleHeaderSort('totalInvoices')}>
-                      Bills <SortIcon active={applied.sortKey === 'totalInvoices'} dir={applied.sortDir} />
-                    </button>
-                  </th>
-                  <th className="px-3 py-1.5 text-right font-sans">
-                    <button className="flex items-center gap-1 ml-auto hover:text-foreground cursor-pointer" onClick={() => handleHeaderSort('totalSpent')}>
-                      Total <SortIcon active={applied.sortKey === 'totalSpent'} dir={applied.sortDir} />
-                    </button>
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {paginatedList.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="text-center py-8 text-muted-foreground text-xs space-y-2">
-                      <p>No matching customers found.</p>
-                      <button onClick={clearFilters} className="text-[#004C8F] underline text-xs font-medium cursor-pointer">
-                        Reset search and filters
-                      </button>
-                    </td>
-                  </tr>
-                ) : (
-                  paginatedList.map((c) => {
-                    const dateObj = c.lastDate ? new Date(c.lastDate) : null;
-                    const formattedDate = dateObj && isValid(dateObj) ? format(dateObj, 'dd/MM/yy') : '—';
-
-                    return (
-                      <tr 
-                        key={c.id} 
-                        onClick={() => navigate(`/customer/${c.mobile}`)}
-                        className="hover:bg-accent/40 transition-colors leading-tight cursor-pointer"
-                      >
-                        <td className="px-3 py-1.5 font-bold text-foreground font-sans">
-                          <div className="truncate max-w-[170px]">{c.name}</div>
-                          {c.vendorIds.size > 0 && (
-                            <div className="flex flex-wrap gap-1 mt-0.5">
-                              {[...c.vendorIds].map((vid) => (
-                                <span key={vid} className="text-[9px] bg-secondary text-secondary-foreground rounded px-1 leading-none py-0.5 font-mono">
-                                  {vendorLabel[vid] || vid}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-3 py-1.5 text-muted-foreground">{c.mobile}</td>
-                        <td className="px-3 py-1.5 text-muted-foreground whitespace-nowrap">
-                          {formattedDate}
-                        </td>
-                        <td className="px-3 py-1.5 text-center font-bold font-sans">{c.totalInvoices}</td>
-                        <td className="px-3 py-1.5 text-right font-black text-foreground font-sans">
-                          ₹{c.totalSpent.toLocaleString('en-IN')}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {/* Mobile Card View */}
-          <div className="grid grid-cols-1 gap-2 md:hidden">
-            {paginatedList.length === 0 ? (
-              <div className="text-center py-8 text-muted-foreground text-xs space-y-2 bg-card rounded-md border border-border/80">
-                <p>No matching customers found.</p>
-                <button onClick={clearFilters} className="text-[#004C8F] underline text-xs font-medium">
-                  Reset search and filters
-                </button>
-              </div>
-            ) : (
-              paginatedList.map((c) => {
-                const dateObj = c.lastDate ? new Date(c.lastDate) : null;
-                const formattedDate = dateObj && isValid(dateObj) ? format(dateObj, 'dd/MM/yy') : '—';
-
-                return (
-                  <Card 
-                    key={c.id} 
-                    onClick={() => navigate(`/customer/${c.mobile}`)}
-                    className="rounded-md border-border/80 shadow-2xs hover:border-primary/50 transition-colors cursor-pointer bg-card"
-                  >
-                    <CardContent className="p-2.5 space-y-1.5 leading-tight">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="font-bold text-[13px] text-foreground truncate">{c.name}</p>
-                          <p className="text-[12px] text-muted-foreground font-mono mt-0.5">{c.mobile}</p>
-                        </div>
-                        <span className="text-xs font-black text-[#004C8F] font-mono shrink-0">
-                          ₹{c.totalSpent.toLocaleString('en-IN')}
-                        </span>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary font-extrabold text-sm">
+                      {(c.name[0] || "C").toUpperCase()}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-foreground truncate">{c.name}</span>
+                        {c.totalInvoices > 1 && <Badge variant="success">Repeat</Badge>}
                       </div>
-
-                      <div className="flex items-center justify-between pt-1.5 border-t border-border/60 text-[12px]">
-                        <div className="flex items-center gap-1 text-muted-foreground font-mono">
-                          <Calendar className="w-3 h-3" /> {formattedDate}
-                        </div>
-                        <span className="font-bold text-muted-foreground font-sans">
-                          {c.totalInvoices} bill{c.totalInvoices !== 1 ? 's' : ''}
-                        </span>
+                      <div className="text-xs font-mono text-muted-foreground">
+                        {c.mobile || "No mobile recorded"}
                       </div>
-                    </CardContent>
-                  </Card>
-                );
-              })
-            )}
+                      <div className="text-[11px] text-muted-foreground num">
+                        {c.totalInvoices} bill{c.totalInvoices === 1 ? "" : "s"} · Last {formatDateIN(c.lastDateRaw)}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 text-right">
+                    <div>
+                      <div className="text-sm font-extrabold text-foreground num">{formatINR(Math.round(c.totalSpent))}</div>
+                      {c.addonsRev > 0 && (
+                        <div className="text-[11px] text-success font-semibold num">+{formatINR(Math.round(c.addonsRev))} add-ons</div>
+                      )}
+                    </div>
+                    <ArrowIcon className="h-4 w-4 text-muted-foreground group-hover:text-primary transition-colors" />
+                  </div>
+                </Link>
+              );
+            })}
           </div>
 
-          {/* Compact Pagination Bar */}
-          {filtered.length > 0 && (
-            <div className="flex items-center justify-between px-1 py-1 text-xs text-muted-foreground">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px]">Rows:</span>
-                <select
-                  value={perPage}
-                  onChange={(e) => {
-                    setPerPage(Number(e.target.value));
-                    setPage(1);
-                  }}
-                  className="h-6 rounded border border-border bg-card px-1 text-[11px] outline-none focus:border-[#004C8F] font-medium"
-                >
-                  {PER_PAGE_OPTIONS.map((val) => (
-                    <option key={val} value={val}>{val}</option>
-                  ))}
-                </select>
-                <span className="text-[11px] hidden sm:inline">
-                  ({Math.min((page - 1) * perPage + 1, filtered.length)}–{Math.min(page * perPage, filtered.length)} of {filtered.length})
-                </span>
-              </div>
-
-              <div className="flex items-center gap-1">
-                <span className="text-[11px] mr-1">
-                  Page {page} of {totalPages}
-                </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="h-6 w-6 p-0 rounded"
-                >
-                  <ChevronLeft className="w-3 h-3" />
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  className="h-6 w-6 p-0 rounded"
-                >
-                  <ChevronRight className="w-3 h-3" />
-                </Button>
-              </div>
+          <div className="flex items-center justify-between text-xs text-muted-foreground pt-1">
+            <span className="num">
+              Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filtered.length)} of {filtered.length}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button size="xs" variant="outline" disabled={safePage <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+                <ChevronLeft className="h-3.5 w-3.5" /> Prev
+              </Button>
+              <span className="font-semibold text-foreground num px-2">{safePage} / {totalPages}</span>
+              <Button size="xs" variant="outline" disabled={safePage >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>
+                Next <ChevronRight className="h-3.5 w-3.5" />
+              </Button>
             </div>
-          )}
+          </div>
         </>
       )}
     </div>

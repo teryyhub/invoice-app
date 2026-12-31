@@ -10,6 +10,12 @@ $alias   = "cminvoice"
 
 if (-not (Test-Path $gradle)) { throw "Run this from the project root (android\app\build.gradle not found)." }
 
+function ConvertFrom-SecureStringPlain([SecureString]$ss) {
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
 # --- 1. Find keytool ---
 $keytool = $null
 foreach ($c in @("$env:JAVA_HOME\bin\keytool.exe", "C:\Program Files\Android\Android Studio\jbr\bin\keytool.exe")) {
@@ -21,24 +27,31 @@ if (-not $keytool) {
 }
 if (-not $keytool) { throw "keytool not found. Install Android Studio or set JAVA_HOME." }
 
-# --- 2. Create the keystore (skipped if it already exists) ---
+# --- 2. Create or reuse keystore ---
+$pwd = $null
 if (Test-Path $jks) {
     Write-Host "Keystore already exists, reusing it: $jks" -ForegroundColor Yellow
     $sec = Read-Host "Enter the existing keystore password" -AsSecureString
+    $pwd = ConvertFrom-SecureStringPlain $sec
 } else {
-    $sec  = Read-Host "Choose a keystore password (min 6 chars, avoid backslashes)" -AsSecureString
+    $sec  = Read-Host "Choose a keystore password (min 6 chars)" -AsSecureString
     $sec2 = Read-Host "Repeat the password" -AsSecureString
-    $p1 = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
-    $p2 = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec2))
+    $p1 = ConvertFrom-SecureStringPlain $sec
+    $p2 = ConvertFrom-SecureStringPlain $sec2
     if ($p1 -ne $p2) { throw "Passwords do not match." }
-    & $keytool -genkeypair -storetype PKCS12 -keystore $jks -alias $alias `
-        -keyalg RSA -keysize 2048 -validity 10000 `
-        -storepass $p1 -keypass $p1 -dname "CN=CM Invoice, C=IN"
-    if ($LASTEXITCODE -ne 0) { throw "keytool failed." }
+    $env:CM_KS_PASS = $p1
+    try {
+        & $keytool -genkeypair -storetype PKCS12 -keystore $jks -alias $alias `
+            -keyalg RSA -keysize 2048 -validity 10000 `
+            -storepass:env CM_KS_PASS -keypass:env CM_KS_PASS -dname "CN=CM Invoice, C=IN"
+        if ($LASTEXITCODE -ne 0) { throw "keytool failed." }
+    } finally {
+        Remove-Item Env:\CM_KS_PASS -ErrorAction SilentlyContinue
+    }
+    $pwd = $p1
 }
-$pwd = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
 
-# --- 3. keystore.properties (PKCS12 uses one password for store and key) ---
+# --- 3. Write keystore.properties (ASCII, PKCS12 uses one password) ---
 $esc = $pwd.Replace("\", "\\")
 @(
     "storeFile=cminvoice-release.jks",
@@ -48,72 +61,42 @@ $esc = $pwd.Replace("\", "\\")
 ) | Set-Content -Path $props -Encoding ascii
 Write-Host "Wrote $props"
 
-# --- 4. .gitignore ---
+# --- 4. Ensure .gitignore ignores secrets (anchored, skips commented lines) ---
 $gi = Join-Path $android ".gitignore"
 if (-not (Test-Path $gi)) { New-Item -ItemType File -Path $gi | Out-Null }
-$giText = Get-Content $gi -Raw
+$giText = (Get-Content $gi -Raw)
 if ($null -eq $giText) { $giText = "" }
-foreach ($line in @("keystore.properties", "*.jks")) {
-    if ($giText -notmatch [regex]::Escape($line)) { Add-Content $gi $line }
+foreach ($line in @("keystore.properties", "*.jks", "*.keystore", "*.bak")) {
+    $pattern = "(?m)^\s*" + [regex]::Escape($line) + "\s*$"
+    if ($giText -notmatch $pattern) { Add-Content -Path $gi -Value $line }
 }
 
-# --- 5. Patch android/app/build.gradle (backup first, safe to re-run) ---
-Copy-Item $gradle "$gradle.bak" -Force
-$g = Get-Content $gradle -Raw
-
-if ($g -notmatch "keystoreProperties") {
-    $header = @'
-def keystoreProperties = new Properties()
-def keystorePropertiesFile = rootProject.file("keystore.properties")
-if (keystorePropertiesFile.exists()) {
-    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
-}
-
-'@
-    $i = $g.IndexOf("android {")
-    if ($i -lt 0) { throw "Could not find 'android {' in build.gradle" }
-    $g = $g.Insert($i, $header)
-}
-
-if ($g -notmatch "signingConfigs") {
-    $block = @'
-    signingConfigs {
-        release {
-            storeFile file(keystoreProperties['storeFile'])
-            storePassword keystoreProperties['storePassword']
-            keyAlias keystoreProperties['keyAlias']
-            keyPassword keystoreProperties['keyPassword']
-        }
-    }
-'@
-    $j = $g.IndexOf("buildTypes {")
-    if ($j -lt 0) { throw "Could not find 'buildTypes {' in build.gradle" }
-    $g = $g.Insert($j, $block + "    ")
-}
-
-if ($g -notmatch "signingConfig signingConfigs.release") {
-    $g = $g -replace '(buildTypes\s*\{\s*release\s*\{)', ('$1' + "`r`n            signingConfig signingConfigs.release")
-}
-
-Set-Content -Path $gradle -Value $g -Encoding utf8
-Write-Host "Patched build.gradle (backup: build.gradle.bak)"
-
-# --- 6. Build ---
+# --- 5. Build web assets + Capacitor sync ---
 npm run build
 if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
 npx cap sync android
 if ($LASTEXITCODE -ne 0) { throw "cap sync failed." }
 
+# --- 6. Build APK + AAB safely ---
 Push-Location $android
-.\gradlew --stop
-.\gradlew assembleRelease
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw "assembleRelease failed." }
-.\gradlew bundleRelease
-Pop-Location
+try {
+    .\gradlew --stop
+    .\gradlew assembleRelease
+    if ($LASTEXITCODE -ne 0) { throw "assembleRelease failed." }
+    .\gradlew bundleRelease
+    if ($LASTEXITCODE -ne 0) { throw "bundleRelease failed." }
+} finally {
+    Pop-Location
+}
 
-# --- 7. Show the release SHA-1 for Google Cloud ---
-Write-Host "`n=== Release SHA-1 (add to a new Android OAuth client) ===" -ForegroundColor Cyan
-& $keytool -list -v -keystore $jks -alias $alias -storepass $pwd | Select-String "SHA1|SHA-256"
+# --- 7. Show release SHA-1 / SHA-256 without exposing password in CLI ---
+Write-Host "`n=== Release SHA-1 (add to Android OAuth client) ===" -ForegroundColor Cyan
+$env:CM_KS_PASS = $pwd
+try {
+    & $keytool -list -v -keystore $jks -alias $alias -storepass:env CM_KS_PASS | Select-String "SHA1|SHA-256"
+} finally {
+    Remove-Item Env:\CM_KS_PASS -ErrorAction SilentlyContinue
+}
 
 Write-Host "`nAPK: $app\build\outputs\apk\release\app-release.apk" -ForegroundColor Green
 Write-Host "AAB: $app\build\outputs\bundle\release\app-release.aab" -ForegroundColor Green

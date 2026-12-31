@@ -1,82 +1,102 @@
-import React, { useState } from "react";
+// src/pages/VerifyOtp.jsx
+// Complete email OTP verification page (handles refresh cleanly via editable email + resend).
+import { useState } from "react";
+import { useLocation, useNavigate, Link } from "react-router-dom";
+import { Loader2, MailCheck, ArrowLeft } from "lucide-react";
+import { supabase } from "@/api/supabaseClient";
 import { useAuth } from "@/lib/AuthContext";
-import { useNavigate, useLocation } from "react-router-dom";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { BrandLogo } from "@/components/shared/PagePrimitives";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { ShieldCheck, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
 export default function VerifyOtp() {
-  const { verifyOtp } = useAuth();
+  const { state } = useLocation();
   const navigate = useNavigate();
-  const location = useLocation();
-  
-  const email = location.state?.email || "";
+  const { verifyOtp } = useAuth();
+
+  const [email, setEmail] = useState(state?.email || "");
   const [otp, setOtp] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [resending, setResending] = useState(false);
 
-  async function handleVerify(e) {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!email) {
-      toast.error("Email not found. Please sign up again.");
-      return;
-    }
+    const cleanEmail = email.trim();
+    const cleanOtp = otp.replace(/\D/g, "");
+    if (!cleanEmail) return toast.error("Enter your email address.");
+    if (cleanOtp.length !== 6) return toast.error("Enter the 6-digit verification code.");
 
-    setLoading(true);
+    setBusy(true);
     try {
-      await verifyOtp(email, otp);
-      toast.success("Email verified successfully!");
-      navigate("/", { replace: true });
+      await verifyOtp(cleanEmail, cleanOtp, "signup");
+      toast.success("Email verified! Welcome.");
+      navigate("/dashboard", { replace: true });
     } catch (err) {
-      toast.error(err.message || "Invalid OTP. Please try again.");
+      toast.error(err?.message || "Invalid verification code.");
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
-  }
+  };
+
+  const handleResend = async () => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail) return toast.error("Enter your email address first.");
+    setResending(true);
+    try {
+      const { error } = await supabase.auth.resend({ type: "signup", email: cleanEmail });
+      if (error) throw error;
+      toast.success("Verification code resent.");
+    } catch (err) {
+      toast.error(err?.message || "Could not resend code.");
+    } finally {
+      setResending(false);
+    }
+  };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-4">
-      <div className="w-full max-w-sm">
-        <div className="text-center mb-8">
-          <div className="w-14 h-14 rounded-2xl bg-primary flex items-center justify-center mx-auto mb-4 shadow-lg shadow-primary/30">
-            <ShieldCheck className="w-7 h-7 text-primary-foreground" />
-          </div>
-          <h1 className="text-2xl font-bold text-foreground">Verify Your Email</h1>
-          <p className="text-sm text-muted-foreground mt-1">Enter the 6-digit OTP sent to your email</p>
+    <div className="min-h-dvh flex items-center justify-center bg-background p-4 pt-safe pb-safe">
+      <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-card space-y-5">
+        <div className="flex justify-center"><BrandLogo size="md" /></div>
+        <div className="text-center space-y-1">
+          <MailCheck className="h-8 w-8 text-primary mx-auto" />
+          <h1 className="text-xl font-extrabold">Verify Email</h1>
+          <p className="text-xs text-muted-foreground">Enter the 6-digit code sent to your inbox.</p>
         </div>
 
-        <Card className="bg-card border border-border shadow-xl">
-          <CardHeader>
-            <CardTitle className="text-center text-sm font-medium">{email}</CardTitle>
-            <CardDescription className="text-center">Verification Code</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form onSubmit={handleVerify} className="space-y-4">
-              <div className="space-y-2">
-                <Label>OTP Code</Label>
-                <Input 
-                  type="text" 
-                  maxLength={6} 
-                  placeholder="123456" 
-                  className="text-center text-lg tracking-widest font-bold"
-                  value={otp} 
-                  onChange={e => setOtp(e.target.value)}
-                  required
-                />
-              </div>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <Label htmlFor="otp-email">Email</Label>
+            <Input id="otp-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@store.com" required />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="otp-code">6-Digit Code</Label>
+            <Input
+              id="otp-code"
+              inputMode="numeric"
+              maxLength={6}
+              value={otp}
+              onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              placeholder="123456"
+              className="font-mono text-center text-2xl tracking-[0.4em]"
+              required
+            />
+          </div>
+          <Button type="submit" disabled={busy || otp.length !== 6} className="w-full h-11">
+            {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+            Verify &amp; Continue
+          </Button>
+        </form>
 
-              <Button 
-                type="submit" 
-                disabled={loading} 
-                className="w-full py-6 text-md font-semibold gap-2"
-              >
-                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Verify Account"}
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
+        <div className="flex items-center justify-between text-xs pt-2 border-t border-border/60">
+          <Link to="/login" className="inline-flex items-center gap-1 text-muted-foreground hover:text-primary">
+            <ArrowLeft className="h-3.5 w-3.5" /> Login
+          </Link>
+          <button type="button" onClick={handleResend} disabled={resending} className="font-semibold text-primary hover:underline">
+            {resending ? "Sending…" : "Resend code"}
+          </button>
+        </div>
       </div>
     </div>
   );

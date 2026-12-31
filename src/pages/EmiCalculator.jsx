@@ -1,1106 +1,1131 @@
 // src/pages/EmiCalculator.jsx
-import React, { useState, useMemo, useRef, useEffect, useCallback } from "react";
-import { Calculator, Settings, X, AlertCircle, Printer, ShieldAlert, Download, Palette, FileText, ArrowLeft, Check, Edit3, Maximize2 } from "lucide-react";
-import { useNavigate, useLocation } from "react-router-dom";
+// Compact EMI Calculator preserving the classic Chola A4 Repayment Schedule layout
+// (Color/B&W toggle, S.No/Due Date/Principal/EMI Courier table, EN+TE instructions, ACKO/Uninsured box)
+// powered by our Auto (Closest) / Floor / Ceil zero-overpayment engine (1–60 mo, month-end clamping).
+import { useState, useMemo, useEffect, useRef, useCallback } from "react";
+import { useLocation } from "react-router-dom";
 import html2canvas from "html2canvas";
-import jspdf from "jspdf";
-import { Capacitor } from "@capacitor/core";
-import { Filesystem, Directory } from "@capacitor/filesystem";
+import { jsPDF } from "jspdf";
+import {
+  Calculator,
+  Download,
+  Image as ImageIcon,
+  Share2,
+  Printer,
+  Settings,
+  RotateCcw,
+  CalendarClock,
+  IndianRupee,
+  Loader2,
+  AlertCircle,
+  ShieldAlert,
+  Palette,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  FileText,
+} from "lucide-react";
+import { ACKO_ID, AVAILABLE_ADDONS } from "@/lib/addons";
+import {
+  MAX_EMI_TENURE,
+  calculateEmiSchedule,
+  deriveAddonsFromPassedState,
+  getDefaultFirstEmiDate,
+  loadEmiSettings,
+  resolveEmiAddons,
+  saveEmiSettings,
+} from "@/lib/domain/emi";
+import { formatDateIN } from "@/lib/domain/dates";
+import { formatINR, round2, sanitizeFileName, toNumber } from "@/lib/domain/gst";
+import { exportFile, isShareCancelled } from "@/lib/domain/exports";
+import { PageHeader } from "@/components/shared/PagePrimitives";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { toast } from "sonner";
 
-const AVAILABLE_ADDONS = [
-  { id: "one_assist", name: "ONE ASSIST HOME ASSURE", amount: 1099 },
-  { id: "anmol_xpress", name: "ANMOL XPRESS HEALTH", amount: 799 },
-  { id: "hdfc_suraksha", name: "HDFC LIFE JEEVAN SURAKSHA", amount: 745 },
+const ROUNDING_OPTIONS = [
+  { id: "auto", label: "Auto (Closest)", hint: "Picks floor or ceil for smallest gap on last EMI" },
+  { id: "floor", label: "Floor", hint: "Drop decimals; remainder added to last EMI" },
+  { id: "ceil", label: "Ceil", hint: "Round up; difference deducted on last EMI" },
 ];
 
+const CHOLA_ONE_URL = "https://play.google.com/store/apps/details?id=io.ionic.d2c";
+const ACKO_APP_URL = "https://play.google.com/store/apps/details?id=com.acko.android";
+
 const A4_WIDTH = 794;
-const A4_HEIGHT = 1122;
-const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 3;
+const A4_MIN_HEIGHT = 1122;
 
-function calculateAckoPlan(price) {
-  const p = parseFloat(price) || 0;
-  if (p >= 10000 && p <= 15000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 999 };
-  if (p > 15000 && p <= 20000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 1399 };
-  if (p > 20000 && p <= 25000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 1799 };
-  if (p > 25000 && p <= 30000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 2199 };
-  if (p > 30000 && p <= 35000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 2499 };
-  if (p > 35000 && p <= 50000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 3299 };
-  if (p > 50000 && p <= 70000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 4699 };
-  if (p > 70000 && p <= 100000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 6599 };
-  if (p > 100000 && p <= 120000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 8499 };
-  if (p > 120000 && p <= 140000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 9999 };
-  if (p > 140000 && p <= 160000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 11599 };
-  if (p > 160000 && p <= 180000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 13099 };
-  if (p > 180000 && p <= 200000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 14599 };
-  return null;
+function ordinal(n) {
+  const s = ["th", "st", "nd", "rd"];
+  const v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
 }
 
-function getTouchDistance(t1, t2) {
-  const dx = t1.clientX - t2.clientX;
-  const dy = t1.clientY - t2.clientY;
-  return Math.hypot(dx, dy);
+function formatExactINR(value, showSymbol = false) {
+  const rounded = round2(value);
+  return formatINR(rounded, {
+    decimals: Number.isInteger(rounded) ? 0 : 2,
+    showSymbol,
+  });
 }
 
-async function saveToDownloadsFolder(fileName, base64Data) {
-  try {
-    if (Capacitor.getPlatform() === "android") {
-      const perm = await Filesystem.requestPermissions();
-      if (perm.publicStorage !== "granted") {
-        toast.error("Storage permission is required to save to Download/CM Invoice/.", {
-          duration: 8000,
+function buildQrSrc(targetUrl) {
+  return `https://api.qrserver.com/v1/create-qr-code/?size=210x210&margin=4&data=${encodeURIComponent(
+    targetUrl
+  )}`;
+}
+
+async function waitForImages(container, timeoutMs = 2500) {
+  const imgs = Array.from(container.querySelectorAll("img"));
+  if (imgs.length === 0) return;
+  await Promise.race([
+    Promise.all(
+      imgs.map((img) => {
+        if (img.complete) return Promise.resolve();
+        return new Promise((resolve) => {
+          const done = () => resolve();
+          img.addEventListener("load", done, { once: true });
+          img.addEventListener("error", done, { once: true });
         });
-        return;
-      }
-    }
-
-    const relativePath = `Download/CM Invoice/${fileName}`;
-    await Filesystem.writeFile({
-      path: relativePath,
-      data: base64Data,
-      directory: Directory.ExternalStorage,
-      recursive: true,
-    });
-
-    toast.success(`Saved to ${relativePath}`, { duration: 5000 });
-  } catch (err) {
-    const msg = String(err?.message || err);
-    toast.error("Save failed: " + msg, { duration: 10000 });
-    throw err;
-  }
+      })
+    ),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
 }
 
 export default function EmiCalculator() {
-  const navigate = useNavigate();
   const location = useLocation();
-  const passedState = location.state || {};
+  const sheetRef = useRef(null);
+  const previewWrapRef = useRef(null);
 
-  const [netLoanAmount, setNetLoanAmount] = useState(() => {
-    if (passedState.loanAmount !== undefined && passedState.loanAmount !== "") return String(passedState.loanAmount);
-    if (passedState.totalPrincipal !== undefined && passedState.totalPrincipal !== "") {
-      const addons = Number(passedState.addonsAmount) || 0;
-      return String(Number(passedState.totalPrincipal) - addons);
-    }
-    return "";
-  });
+  const initialSettings = useMemo(() => loadEmiSettings(), []);
+  const [defaultDay, setDefaultDay] = useState(initialSettings.defaultDay);
+  const [roundingMode, setRoundingMode] = useState(initialSettings.roundingMode);
+  const [draftDay, setDraftDay] = useState(String(initialSettings.defaultDay));
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [loanDetailsOpen, setLoanDetailsOpen] = useState(false);
 
-  const [productCost, setProductCost] = useState(() => {
-    if (passedState.productCost !== undefined && passedState.productCost !== "") return String(passedState.productCost);
-    if (passedState.product_price !== undefined && passedState.product_price !== "") return String(passedState.product_price);
-    if (passedState.product_cost !== undefined && passedState.product_cost !== "") return String(passedState.product_cost);
-    if (passedState.mrp !== undefined && passedState.mrp !== "") return String(passedState.mrp);
-    return "";
-  });
-
-  const [tenureMonths, setTenureMonths] = useState(() => passedState.tenure !== undefined && passedState.tenure !== "" ? String(passedState.tenure) : "");
-  const [loanNo, setLoanNo] = useState(() => passedState.loanNumber !== undefined && passedState.loanNumber !== "" ? String(passedState.loanNumber) : "");
-
-  const [doDate, setDoDate] = useState(() => {
-    if (passedState.doDate) return passedState.doDate;
-    const today = new Date();
-    const year = today.getFullYear();
-    const month = String(today.getMonth() + 1).padStart(2, '0');
-    const day = String(today.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  });
-
-  const [selectedAddons, setSelectedAddons] = useState(() => {
-    if (passedState.selectedAddons && Array.isArray(passedState.selectedAddons)) {
-      return passedState.selectedAddons.map(a => typeof a === 'object' ? (a.id || a.name) : a);
-    }
-    if (passedState.addons && Array.isArray(passedState.addons)) {
-      return passedState.addons.map(a => typeof a === 'object' ? (a.id || a.name) : a);
-    }
-    const initial = [];
-    if (passedState.hasAcko) initial.push("acko_mobile");
-    return initial;
-  });
+  const [loanNo, setLoanNo] = useState("");
+  const [productCost, setProductCost] = useState("");
+  const [baseLoanAmount, setBaseLoanAmount] = useState("");
+  const [tenureMonths, setTenureMonths] = useState("12");
+  const [firstEmiDate, setFirstEmiDate] = useState(() =>
+    getDefaultFirstEmiDate("", initialSettings.defaultDay)
+  );
+  const [selectedAddons, setSelectedAddons] = useState([]);
+  const [passedAckoAmount, setPassedAckoAmount] = useState(null);
+  const [productEdited, setProductEdited] = useState(false);
 
   const [isColorTheme, setIsColorTheme] = useState(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [defaultDay, setDefaultDay] = useState("5");
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [isPdfDownloading, setIsPdfDownloading] = useState(false);
-
-  const [isGenerated, setIsGenerated] = useState(false);
-
-  const scheduleRef = useRef(null);
-  const containerRef = useRef(null);
-  const pinchStateRef = useRef({
-    active: false,
-    startDist: 0,
-    startZoom: 1,
-  });
-
   const [fitScale, setFitScale] = useState(1);
   const [userZoom, setUserZoom] = useState(1);
-  const [isPinching, setIsPinching] = useState(false);
+  const [exporting, setExporting] = useState("");
 
-  const effectiveScale = useMemo(() => {
-    const combined = fitScale * userZoom;
-    return Math.min(MAX_ZOOM, Math.max(0.2, Number(combined.toFixed(4))));
-  }, [fitScale, userZoom]);
-
-  const calculatedAcko = calculateAckoPlan(productCost !== "" ? productCost : netLoanAmount);
-  const isDeviceInsurance = selectedAddons.includes("acko_mobile");
-
-  const toggleAddon = (addonId) => {
-    setSelectedAddons(prev =>
-      prev.includes(addonId) ? prev.filter(id => id !== addonId) : [...prev, addonId]
+  useEffect(() => {
+    const s = location.state;
+    if (!s) return;
+    setLoanNo(String(s.loanNo || ""));
+    setProductCost(s.productCost != null && s.productCost !== "" ? String(s.productCost) : "");
+    setBaseLoanAmount(
+      s.netLoanAmount != null && s.netLoanAmount !== "" ? String(s.netLoanAmount) : ""
     );
-  };
+    setTenureMonths(
+      s.tenure ? String(Math.min(MAX_EMI_TENURE, Math.max(1, Math.round(toNumber(s.tenure, 12))))) : "12"
+    );
+    setFirstEmiDate(getDefaultFirstEmiDate(s.doDate || "", defaultDay));
+    const derived = deriveAddonsFromPassedState(s);
+    setSelectedAddons(derived.ids);
+    setPassedAckoAmount(derived.passedAckoAmount);
+    setProductEdited(false);
+  }, [location.state, defaultDay]);
 
-  const firstEmiDate = useMemo(() => {
-    if (!doDate) return "";
-    const parts = doDate.split("-");
-    if (parts.length !== 3) return doDate;
+  const { items: addonItems, activeAcko } = useMemo(
+    () =>
+      resolveEmiAddons(
+        selectedAddons,
+        productCost,
+        productEdited ? null : passedAckoAmount
+      ),
+    [selectedAddons, productCost, productEdited, passedAckoAmount]
+  );
 
-    const year = parseInt(parts[0], 10);
-    const month = parseInt(parts[1], 10) - 1;
-    const day = parseInt(parts[2], 10);
+  const totalAddons = useMemo(
+    () => addonItems.reduce((sum, item) => sum + toNumber(item.amount, 0), 0),
+    [addonItems]
+  );
 
-    const d = new Date(year, month, day);
-    if (isNaN(d.getTime())) return doDate;
+  const isDeviceInsurance = Boolean(activeAcko && selectedAddons.includes(ACKO_ID));
 
-    let targetYear = year;
-    let targetMonth = month;
+  const calc = useMemo(
+    () =>
+      calculateEmiSchedule({
+        baseLoanAmount,
+        addonsTotal: totalAddons,
+        tenureMonths,
+        firstEmiDate,
+        billingDay: null,
+        roundingMode,
+      }),
+    [baseLoanAmount, totalAddons, tenureMonths, firstEmiDate, roundingMode]
+  );
 
-    if (day <= 20) {
-      targetMonth += 1;
-    } else {
-      targetMonth += 2;
-    }
-
-    const dayNum = parseInt(defaultDay, 10) || 5;
-    const finalDate = new Date(targetYear, targetMonth, dayNum);
-
-    const yyyy = finalDate.getFullYear();
-    const mm = String(finalDate.getMonth() + 1).padStart(2, '0');
-    const dd = String(finalDate.getDate()).padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}`;
-  }, [doDate, defaultDay]);
-
-  const computeAutoFit = useCallback(() => {
-    const el = containerRef.current;
+  const computeFit = useCallback(() => {
+    const el = previewWrapRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const availableWidth = (rect.width || el.clientWidth || window.innerWidth) - 24;
-    if (availableWidth > 0) {
-      setFitScale(Math.min(1, availableWidth / A4_WIDTH));
-    }
+    const avail = (el.clientWidth || window.innerWidth) - 16;
+    if (avail > 0) setFitScale(Math.min(1, avail / A4_WIDTH));
   }, []);
 
   useEffect(() => {
-    if (!isGenerated) return;
-    computeAutoFit();
-    const raf = requestAnimationFrame(computeAutoFit);
-    const timer = setTimeout(computeAutoFit, 80);
-    window.addEventListener("resize", computeAutoFit, { passive: true });
+    if (calc.schedule.length === 0) return;
+    computeFit();
+    const raf = requestAnimationFrame(computeFit);
+    window.addEventListener("resize", computeFit, { passive: true });
     return () => {
       cancelAnimationFrame(raf);
-      clearTimeout(timer);
-      window.removeEventListener("resize", computeAutoFit);
+      window.removeEventListener("resize", computeFit);
     };
-  }, [isGenerated, computeAutoFit]);
+  }, [calc.schedule.length, computeFit]);
 
-  const handleResetFit = () => {
+  const effectiveScale = Math.max(0.35, Math.min(1.6, fitScale * userZoom));
+
+  const handleRoundingChange = (nextMode) => {
+    const clean = saveEmiSettings({ defaultDay, roundingMode: nextMode });
+    setRoundingMode(clean.roundingMode);
+  };
+
+  const toggleAddon = (id) => {
+    setSelectedAddons((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const resetAll = () => {
+    setLoanNo("");
+    setProductCost("");
+    setBaseLoanAmount("");
+    setTenureMonths("12");
+    setFirstEmiDate(getDefaultFirstEmiDate("", defaultDay));
+    setSelectedAddons([]);
+    setPassedAckoAmount(null);
+    setProductEdited(false);
     setUserZoom(1);
-    computeAutoFit();
   };
 
-  const handleTouchStart = (e) => {
-    if (e.touches.length === 2) {
-      const dist = getTouchDistance(e.touches[0], e.touches[1]);
-      if (dist > 0) {
-        pinchStateRef.current = {
-          active: true,
-          startDist: dist,
-          startZoom: userZoom,
-        };
-        setIsPinching(true);
+  const openSettings = () => {
+    setDraftDay(String(defaultDay));
+    setSettingsOpen(true);
+  };
+
+  const saveSettings = () => {
+    const clean = saveEmiSettings({ defaultDay: draftDay, roundingMode });
+    setDefaultDay(clean.defaultDay);
+    setFirstEmiDate(getDefaultFirstEmiDate("", clean.defaultDay));
+    setSettingsOpen(false);
+    toast.success(`Default EMI day saved (${ordinal(clean.defaultDay)} of every month).`);
+  };
+
+  const dueBeforeDay = Math.max(1, defaultDay - 1);
+  const fundBeforeDay = defaultDay > 7 ? defaultDay - 7 : Math.max(1, 28 + defaultDay - 7);
+
+  // Clone into an unscaled 794px offscreen stage so exports are always razor-sharp A4
+  // regardless of mobile/desktop preview zoom.
+  const renderCanvas = async () => {
+    const src = sheetRef.current;
+    if (!src) throw new Error("Schedule sheet is not ready.");
+
+    if (document.fonts?.ready) {
+      try {
+        await document.fonts.ready;
+      } catch {
+        // continue
       }
     }
-  };
 
-  const handleTouchMove = (e) => {
-    if (pinchStateRef.current.active && e.touches.length === 2) {
-      e.preventDefault();
-      const currentDist = getTouchDistance(e.touches[0], e.touches[1]);
-      if (currentDist > 0 && pinchStateRef.current.startDist > 0) {
-        const ratio = currentDist / pinchStateRef.current.startDist;
-        const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, pinchStateRef.current.startZoom * ratio));
-        setUserZoom(Number(nextZoom.toFixed(3)));
-      }
-    }
-  };
+    const host = document.createElement("div");
+    host.style.position = "fixed";
+    host.style.left = "-12000px";
+    host.style.top = "0px";
+    host.style.width = `${A4_WIDTH}px`;
+    host.style.background = "#ffffff";
+    host.style.zIndex = "-1";
+    host.style.pointerEvents = "none";
 
-  const handleTouchEnd = (e) => {
-    if (e.touches.length < 2) {
-      pinchStateRef.current.active = false;
-      setIsPinching(false);
-    }
-  };
-
-  const handleWheel = (e) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.12 : -0.12;
-      setUserZoom((z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number((z + delta).toFixed(3)))));
-    }
-  };
-
-  const handleSaveSettings = () => {
-    setIsSettingsOpen(false);
-  };
-
-  const formatDateToDDMMYYYY = (dateStr) => {
-    if (!dateStr) return "";
-    const parts = dateStr.split("-");
-    if (parts.length === 3) {
-      const [yyyy, mm, dd] = parts;
-      return `${dd}/${mm}/${yyyy}`;
-    }
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
-    const dd = String(d.getDate()).padStart(2, '0');
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const yyyy = d.getFullYear();
-    return `${dd}/${mm}/${yyyy}`;
-  };
-
-  const { principal, totalPayment, regularEmiDisplay, schedule } = useMemo(() => {
-    const loan = Number(netLoanAmount) || 0;
-    const n = Math.min(24, Math.max(0, Number(tenureMonths) || 0));
-
-    const selectedAddonsList = selectedAddons.map(id => {
-      if (id === "acko_mobile" && calculatedAcko) return calculatedAcko;
-      return AVAILABLE_ADDONS.find(a => a.id === id || a.name === id);
-    }).filter(Boolean);
-
-    const totalAddons = selectedAddonsList.reduce((sum, item) => sum + (Number(item?.amount) || 0), 0);
-    const baseTotalPrincipal = loan + totalAddons;
-
-    if (baseTotalPrincipal <= 0 || n <= 0) {
-      return { principal: 0, totalPayment: 0, regularEmiDisplay: 0, schedule: [] };
-    }
-
-    let currentPrincipal = baseTotalPrincipal;
-    const rows = [];
-
-    let baseDate = new Date(firstEmiDate || Date.now());
-    if (isNaN(baseDate.getTime())) {
-      baseDate = new Date();
-    }
-
-    const exactEmi = baseTotalPrincipal / n;
-    const regularEmi = Math.ceil(exactEmi);
-
-    let accumulatedPayments = 0;
-
-    for (let month = 1; month <= n; month++) {
-      const installmentDate = new Date(baseDate.getFullYear(), baseDate.getMonth() + (month - 1), baseDate.getDate());
-      const principalForMonth = currentPrincipal;
-
-      let monthAmount = regularEmi;
-      if (month === n) {
-        monthAmount = Math.max(0, Number((baseTotalPrincipal - accumulatedPayments).toFixed(2)));
-      }
-
-      accumulatedPayments += monthAmount;
-      currentPrincipal = Math.max(0, currentPrincipal - monthAmount);
-
-      rows.push({
-        installment: month,
-        dueDate: !isNaN(installmentDate.getTime())
-          ? installmentDate.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
-          : "—",
-        principal: principalForMonth,
-        amount: monthAmount,
-      });
-
-      if (currentPrincipal <= 0 && month < n) break;
-    }
-
-    return {
-      principal: Math.round(baseTotalPrincipal),
-      totalPayment: Math.round(accumulatedPayments),
-      regularEmiDisplay: regularEmi,
-      schedule: rows,
-    };
-  }, [netLoanAmount, tenureMonths, selectedAddons, calculatedAcko, firstEmiDate]);
-
-  const handlePrint = () => {
-    window.print();
-  };
-
-  const captureScheduleCanvas = async () => {
-    const el = scheduleRef.current;
-    if (!el) return null;
-
-    const prevTransform = el.style.transform;
-    const prevLeft = el.style.left;
-    const prevPosition = el.style.position;
-
-    el.style.position = "relative";
-    el.style.left = "0px";
-    el.style.transform = "scale(1)";
+    const clone = src.cloneNode(true);
+    clone.style.transform = "none";
+    clone.style.position = "relative";
+    clone.style.top = "0";
+    clone.style.left = "0";
+    clone.style.width = `${A4_WIDTH}px`;
+    host.appendChild(clone);
+    document.body.appendChild(host);
 
     try {
-      return await html2canvas(el, {
+      await waitForImages(clone);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return await html2canvas(clone, {
         scale: 2,
         useCORS: true,
-        allowTaint: true,
+        allowTaint: false,
         backgroundColor: "#ffffff",
         width: A4_WIDTH,
-        height: A4_HEIGHT,
-        windowWidth: A4_WIDTH,
-        windowHeight: A4_HEIGHT,
+        windowWidth: 1024,
+        scrollX: 0,
+        scrollY: 0,
+        logging: false,
       });
     } finally {
-      el.style.position = prevPosition;
-      el.style.left = prevLeft;
-      el.style.transform = prevTransform;
+      document.body.removeChild(host);
     }
   };
 
-  const handleDownloadJpg = async () => {
-    if (!scheduleRef.current) return;
-    setIsDownloading(true);
-    try {
-      const canvas = await captureScheduleCanvas();
-      if (!canvas) return;
+  const safeBaseName = `Repayment_Schedule_${sanitizeFileName(loanNo || "Chola", "Chola")}`;
 
-      const fileName = `Repayment_Schedule_${loanNo ? loanNo : 'Chola'}.jpg`;
-      const base64Data = canvas.toDataURL("image/jpeg", 0.95).split(",")[1];
-
-      if (Capacitor.isNativePlatform()) {
-        await saveToDownloadsFolder(fileName, base64Data);
-      } else {
-        const link = document.createElement("a");
-        link.href = `data:image/jpeg;base64,${base64Data}`;
-        link.download = fileName;
-        link.click();
-        toast.success("JPG downloaded");
-      }
-    } catch (error) {
-      console.error("Failed to generate JPG image:", error);
-      toast.error("Failed to download JPG: " + (error?.message || error));
-    } finally {
-      setIsDownloading(false);
+  const handleExportPdf = async () => {
+    if (calc.schedule.length === 0) {
+      toast.error("Enter a valid loan amount and tenure first.");
+      return;
     }
-  };
-
-  const handleDownloadPdf = async () => {
-    if (!scheduleRef.current) return;
-    setIsPdfDownloading(true);
+    setExporting("pdf");
     try {
-      const canvas = await captureScheduleCanvas();
-      if (!canvas) return;
-
+      const canvas = await renderCanvas();
       const imgData = canvas.toDataURL("image/jpeg", 0.95);
-      const pdf = new jspdf("p", "mm", "a4");
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+      const pageW = pdf.internal.pageSize.getWidth();
+      const pageH = pdf.internal.pageSize.getHeight();
+      const imgH = (canvas.height * pageW) / canvas.width;
 
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = pdf.internal.pageSize.getHeight();
-
-      pdf.addImage(imgData, "JPEG", 0, 0, pdfWidth, pdfHeight);
-      const fileName = `Repayment_Schedule_${loanNo ? loanNo : 'Chola'}.pdf`;
-
-      if (Capacitor.isNativePlatform()) {
-        const pdfBase64 = pdf.output("datauristring").split(",")[1];
-        await saveToDownloadsFolder(fileName, pdfBase64);
-      } else {
-        pdf.save(fileName);
-        toast.success("PDF downloaded");
+      let left = imgH;
+      let pos = 0;
+      pdf.addImage(imgData, "JPEG", 0, pos, pageW, pageH < imgH ? imgH : pageH);
+      left -= pageH;
+      while (left > 2) {
+        pos = left - imgH;
+        pdf.addPage();
+        pdf.addImage(imgData, "JPEG", 0, pos, pageW, imgH);
+        left -= pageH;
       }
-    } catch (error) {
-      console.error("Failed to generate PDF document:", error);
-      toast.error("Failed to download PDF: " + (error?.message || error));
+
+      const res = await exportFile({
+        blob: pdf.output("blob"),
+        fileName: `${safeBaseName}.pdf`,
+        mimeType: "application/pdf",
+        title: `Repayment Schedule ${loanNo}`,
+      });
+      toast.success(res.mode === "native-share" ? "PDF ready to share or save." : "EMI PDF downloaded.");
+    } catch (err) {
+      toast.error(err?.message || "Failed to export EMI PDF.");
     } finally {
-      setIsPdfDownloading(false);
+      setExporting("");
     }
   };
 
-  const safeSchedule = Array.isArray(schedule) ? schedule : [];
-  const totalItems = safeSchedule.length;
+  const handleExportJpg = async () => {
+    if (calc.schedule.length === 0) {
+      toast.error("Enter a valid loan amount and tenure first.");
+      return;
+    }
+    setExporting("jpg");
+    try {
+      const canvas = await renderCanvas();
+      const blob = await new Promise((resolve, reject) =>
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error("Image export failed."))),
+          "image/jpeg",
+          0.95
+        )
+      );
+      await exportFile({
+        blob,
+        fileName: `${safeBaseName}.jpg`,
+        mimeType: "image/jpeg",
+        title: `Repayment Schedule ${loanNo}`,
+      });
+      toast.success("EMI JPG exported.");
+    } catch (err) {
+      toast.error(err?.message || "Failed to export JPG.");
+    } finally {
+      setExporting("");
+    }
+  };
 
-  let layoutMode = 1;
-  if (totalItems > 12) {
-    layoutMode = 2;
-  }
-  const chunkSize = Math.min(12, Math.ceil(totalItems / layoutMode)) || 1;
-  const col1 = safeSchedule.slice(0, chunkSize);
-  const col2 = layoutMode === 2 ? safeSchedule.slice(chunkSize, chunkSize * 2) : [];
+  const handleShare = async () => {
+    if (calc.schedule.length === 0) {
+      toast.error("Enter a valid loan amount and tenure first.");
+      return;
+    }
+    setExporting("share");
+    try {
+      const canvas = await renderCanvas();
+      const blob = await new Promise((resolve, reject) =>
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error("Share image failed."))),
+          "image/jpeg",
+          0.92
+        )
+      );
+      await exportFile({
+        blob,
+        fileName: `${safeBaseName}.jpg`,
+        mimeType: "image/jpeg",
+        title: `Repayment Schedule ${loanNo}`,
+        preferShare: true,
+      });
+      toast.success("Schedule shared.");
+    } catch (err) {
+      if (!isShareCancelled(err)) toast.error(err?.message || "Share failed.");
+    } finally {
+      setExporting("");
+    }
+  };
 
-  const scaledWidth = Math.round(A4_WIDTH * effectiveScale);
-  const scaledHeight = Math.round(A4_HEIGHT * effectiveScale);
+  const useTwoCols = calc.schedule.length > 12;
+  const mid = Math.ceil(calc.schedule.length / 2);
+  const col1 = useTwoCols ? calc.schedule.slice(0, mid) : calc.schedule;
+  const col2 = useTwoCols ? calc.schedule.slice(mid) : [];
+  const isDenseRows = calc.schedule.length > 24;
+
+  const sheetBorder = isColorTheme ? "#153f74" : "#222222";
+  const headerBg = isColorTheme ? "#153f74" : "#ffffff";
+  const headerSubBg = isColorTheme ? "#0d3c6c" : "#ffffff";
+  const headerText = isColorTheme ? "#ffffff" : "#000000";
+  const headerDivider = isColorTheme ? "#1e4d8c" : "#000000";
+  const cellBorder = isColorTheme ? "#cbd5e1" : "#666666";
+
+  const exactPrintStyle = { WebkitPrintColorAdjust: "exact", printColorAdjust: "exact" };
 
   return (
-    <div className="space-y-4 max-w-7xl mx-auto pb-12 relative">
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Anek+Telugu:ital,wght@0,400;0,600;0,700;1,400&display=swap');
+    <div className="space-y-3.5 animate-fade-up">
+      <PageHeader
+        eyebrow="Repayment Planner"
+        title="EMI Repayment Schedule"
+        actions={
+          <>
+            <Button variant="default" size="sm" onClick={() => setLoanDetailsOpen(true)}>
+              <FileText className="h-3 w-3" /> Loan Details
+            </Button>
+            <label className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card/85 px-2.5 text-[11px] font-semibold cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={isColorTheme}
+                onChange={(e) => setIsColorTheme(e.target.checked)}
+                className="h-3.5 w-3.5 accent-primary"
+              />
+              <Palette className="h-3 w-3 text-primary" />
+              <span>Color</span>
+            </label>
+            <Button variant="outline" size="sm" onClick={openSettings}>
+              <Settings className="h-3 w-3" /> Day ({ordinal(defaultDay)})
+            </Button>
+            <Button variant="outline" size="sm" onClick={resetAll}>
+              <RotateCcw className="h-3 w-3" /> Reset
+            </Button>
+          </>
+        }
+      />
 
-        input[type="number"]::-webkit-inner-spin-button,
-        input[type="number"]::-webkit-outer-spin-button {
-          -webkit-appearance: none;
-          margin: 0;
-        }
-        input[type="number"] {
-          -moz-appearance: textfield;
-        }
-        .telugu-text {
-          font-family: 'Anek Telugu', sans-serif !important;
-        }
-        .fixed-a4-model {
-          width: 794px !important;
-          min-width: 794px !important;
-          max-width: 794px !important;
-          height: 1122px !important;
-          max-height: 1122px !important;
-          font-size: 13px !important;
-          box-sizing: border-box !important;
-          background-color: #ffffff !important;
-          padding: 12px 20px !important;
-          border: 2px solid ${isColorTheme ? '#153f74' : '#222222'} !important;
-          overflow: hidden !important;
-          -webkit-print-color-adjust: exact !important;
-          print-color-adjust: exact !important;
-        }
-        .fixed-a4-model .instructions-section,
-        .fixed-a4-model .instructions-section p,
-        .fixed-a4-model .instructions-section li,
-        .fixed-a4-model .instructions-section span {
-          font-size: 10.5px !important;
-          line-height: 1.18 !important;
-        }
-        .fixed-a4-model .insurance-policy-box,
-        .fixed-a4-model .insurance-policy-box p,
-        .fixed-a4-model .insurance-policy-box li,
-        .fixed-a4-model .insurance-policy-box span {
-          font-size: 11px !important;
-          line-height: 1.18 !important;
-        }
-        .fixed-a4-model .notice-footer .notice-content,
-        .fixed-a4-model .notice-footer .notice-content p,
-        .fixed-a4-model .notice-footer .notice-content span {
-          font-size: 11px !important;
-          line-height: 1.18 !important;
-        }
-        .fixed-a4-model table {
-          font-family: 'Courier New', Courier, monospace !important;
-          border-collapse: collapse !important;
-          -webkit-print-color-adjust: exact !important;
-          print-color-adjust: exact !important;
-        }
-        .fixed-a4-model table th {
-          font-size: 15px !important;
-          letter-spacing: -0.5px;
-          padding: 2px 4px !important;
-          background-color: ${isColorTheme ? '#153f74' : '#ffffff'} !important;
-          color: ${isColorTheme ? '#ffffff' : '#000000'} !important;
-          border: 1px solid ${isColorTheme ? '#153f74' : '#333333'} !important;
-          -webkit-print-color-adjust: exact !important;
-          print-color-adjust: exact !important;
-        }
-        .fixed-a4-model table td {
-          font-size: 15px !important;
-          letter-spacing: -0.5px;
-          padding: 2px 4px !important;
-          border: 1px solid ${isColorTheme ? '#cccccc' : '#666666'} !important;
-          background-color: #ffffff !important;
-          -webkit-print-color-adjust: exact !important;
-          print-color-adjust: exact !important;
-        }
-
-        @media print {
-          @page {
-            size: A4 portrait;
-            margin: 0;
-          }
-          html, body {
-            width: 210mm;
-            height: 297mm;
-            margin: 0 !important;
-            padding: 0 !important;
-            background-color: #ffffff !important;
-            -webkit-print-color-adjust: exact !important;
-            print-color-adjust: exact !important;
-          }
-          body * {
-            visibility: hidden !important;
-          }
-          #printable-schedule-wrapper, #printable-schedule-wrapper * {
-            visibility: visible !important;
-          }
-          #printable-schedule-wrapper {
-            position: fixed !important;
-            left: 0 !important;
-            top: 0 !important;
-            width: 794px !important;
-            height: 1122px !important;
-            margin: 0 !important;
-            padding: 0 !important;
-            background-color: #ffffff !important;
-            display: flex !important;
-            justify-content: center !important;
-            align-items: flex-start !important;
-            z-index: 9999 !important;
-          }
-          .fixed-a4-model {
-            transform: none !important;
-            position: absolute !important;
-            left: 0 !important;
-            top: 0 !important;
-            width: 794px !important;
-            height: 1122px !important;
-            padding: 12px 20px !important;
-            border: 2px solid ${isColorTheme ? '#153f74' : '#222222'} !important;
-            box-shadow: none !important;
-            background-color: #ffffff !important;
-          }
-        }
-      `}</style>
-
-      {/* Header with Parameters Form & Generate/Edit Button */}
-      <div className="no-print bg-card border border-border rounded-xl p-4 shadow-sm space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-border pb-3">
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => navigate(-1)}
-              className="inline-flex items-center justify-center p-1.5 bg-secondary text-secondary-foreground rounded hover:bg-secondary/85 transition cursor-pointer"
-              title="Go Back"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-            <div>
-              <h1 className="text-base font-bold tracking-tight text-foreground flex items-center gap-1.5">
-                <Calculator className="w-4 h-4 text-primary" />
-                Repayment Schedule Generator
-              </h1>
-              <p className="text-[11px] text-muted-foreground">
-                {isGenerated
-                  ? "Pinch with two fingers to zoom in/out, or tap Fit to reset to screen width."
-                  : "Fill in the loan parameters below and click Generate Schedule to create the repayment plan."}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <button
-              onClick={() => setIsSettingsOpen(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-secondary text-secondary-foreground text-xs font-medium rounded hover:bg-secondary/85 transition cursor-pointer"
-              title="EMI Settings"
-            >
-              <Settings className="w-3.5 h-3.5 text-primary" />
-              Settings
-            </button>
-            {isGenerated && (
-              <button
-                onClick={handleResetFit}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-secondary text-secondary-foreground text-xs font-medium rounded hover:bg-secondary/85 transition cursor-pointer"
-                title="Auto-fit to screen"
-              >
-                <Maximize2 className="w-3.5 h-3.5 text-primary" />
-                <span>Fit ({Math.round(effectiveScale * 100)}%)</span>
-              </button>
-            )}
-            {isGenerated && (
-              <button
-                onClick={() => setIsGenerated(false)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-600 text-white text-xs font-bold rounded hover:bg-amber-700 transition cursor-pointer shadow-xs"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                Edit Schedule
-              </button>
-            )}
-            {isGenerated && totalItems > 0 && (
-              <>
-                <button
-                  onClick={handleDownloadPdf}
-                  disabled={isPdfDownloading}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-secondary text-secondary-foreground text-xs font-medium rounded hover:bg-secondary/85 transition disabled:opacity-50 cursor-pointer"
-                >
-                  <FileText className="w-3.5 h-3.5 text-primary" />
-                  {isPdfDownloading ? "Exporting PDF..." : "Download PDF"}
-                </button>
-                <button
-                  onClick={handleDownloadJpg}
-                  disabled={isDownloading}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-secondary text-secondary-foreground text-xs font-medium rounded hover:bg-secondary/85 transition disabled:opacity-50 cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5 text-primary" />
-                  {isDownloading ? "Exporting JPG..." : "Download JPG"}
-                </button>
-                <button
-                  onClick={handlePrint}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-primary text-primary-foreground text-xs font-medium rounded hover:opacity-90 transition cursor-pointer"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  Print A4
-                </button>
-              </>
-            )}
-          </div>
+      {/* Compact KPI + Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl surface-glass px-3 py-2">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+          <span className="inline-flex items-center gap-1 font-bold text-primary num">
+            <IndianRupee className="h-3 w-3" /> {formatExactINR(calc.regularEmi, true)}/mo
+          </span>
+          <span className="text-muted-foreground">
+            Total: <strong className="text-foreground num">{formatExactINR(calc.totalPayment, true)}</strong>
+          </span>
+          <span className="text-muted-foreground">
+            Add-ons: <strong className="text-success num">{formatINR(calc.addons)}</strong>
+          </span>
+          {calc.endDateISO && (
+            <span className="inline-flex items-center gap-1 text-muted-foreground">
+              <CalendarClock className="h-3 w-3 text-info" /> Ends{" "}
+              <strong className="text-foreground num">{formatDateIN(calc.endDateISO, "dd MMM yy")}</strong>
+            </span>
+          )}
+          {calc.schedule.length > 1 && calc.lastEmi !== calc.regularEmi && (
+            <Badge variant="default" className="font-mono text-[10px]">
+              {calc.schedule.length - 1}× {formatExactINR(calc.regularEmi, true)} + Last{" "}
+              {formatExactINR(calc.lastEmi, true)}
+              {roundingMode === "auto" ? ` (${calc.appliedMode})` : ""}
+            </Badge>
+          )}
         </div>
 
-        {/* Inline Parameters Header Form */}
-        {!isGenerated && (
-          <div className="space-y-3 animate-in fade-in">
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2.5 pt-1 text-xs">
-              <div className="space-y-0.5">
-                <label className="font-medium text-muted-foreground">Loan Number</label>
-                <input
-                  type="text"
-                  value={loanNo}
-                  onChange={(e) => setLoanNo(e.target.value)}
-                  placeholder=""
-                  className="w-full px-2.5 py-1 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                />
-              </div>
-
-              <div className="space-y-0.5">
-                <label className="font-medium text-muted-foreground">DO Date</label>
-                <input
-                  type="date"
-                  value={doDate}
-                  onChange={(e) => setDoDate(e.target.value)}
-                  className="w-full px-2.5 py-1 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                />
-              </div>
-
-              <div className="space-y-0.5">
-                <label className="font-medium text-muted-foreground">Product Cost (₹)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={productCost}
-                  onWheel={(e) => e.target.blur()}
-                  onChange={(e) => setProductCost(e.target.value === "" ? "" : Math.max(0, Number(e.target.value)))}
-                  className="w-full px-2.5 py-1 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                />
-              </div>
-
-              <div className="space-y-0.5">
-                <label className="font-medium text-muted-foreground">Net Loan Amount (₹)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={netLoanAmount}
-                  onWheel={(e) => e.target.blur()}
-                  onChange={(e) => setNetLoanAmount(e.target.value === "" ? "" : Math.max(0, Number(e.target.value)))}
-                  className="w-full px-2.5 py-1 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                />
-              </div>
-
-              <div className="space-y-0.5">
-                <label className="font-medium text-muted-foreground">Tenure (Months)</label>
-                <input
-                  type="number"
-                  min="1"
-                  max="24"
-                  step="1"
-                  value={tenureMonths}
-                  onWheel={(e) => e.target.blur()}
-                  onChange={(e) => {
-                    const val = e.target.value === "" ? "" : Math.min(24, Math.max(0, Number(e.target.value)));
-                    setTenureMonths(val);
-                  }}
-                  className="w-full px-2.5 py-1 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                />
-              </div>
-
-              <div className="flex items-end gap-2">
-                <button
-                  onClick={() => {
-                    setUserZoom(1);
-                    setIsGenerated(true);
-                  }}
-                  className="w-full h-7 bg-primary text-primary-foreground font-bold rounded text-xs hover:opacity-90 transition cursor-pointer flex items-center justify-center gap-1 shadow-xs"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  Generate Schedule
-                </button>
-              </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {calc.schedule.length > 0 && (
+            <div className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card/80 px-1 py-0.5 mr-1">
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="Zoom out"
+                onClick={() => setUserZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(2))))}
+              >
+                <ZoomOut className="h-3 w-3" />
+              </Button>
+              <button
+                type="button"
+                onClick={() => setUserZoom(1)}
+                title="Fit to screen"
+                className="inline-flex items-center gap-1 px-1.5 text-[10px] font-mono font-bold text-foreground hover:text-primary"
+              >
+                <Maximize2 className="h-2.5 w-2.5" /> {Math.round(effectiveScale * 100)}%
+              </button>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="Zoom in"
+                onClick={() => setUserZoom((z) => Math.min(1.6, Number((z + 0.1).toFixed(2))))}
+              >
+                <ZoomIn className="h-3 w-3" />
+              </Button>
             </div>
-
-            {/* Add-ons and Theme controls row */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-border/60 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-bold text-[10px] uppercase tracking-wide text-muted-foreground">Add-ons:</span>
-
-                <div
-                  onClick={() => calculatedAcko && toggleAddon("acko_mobile")}
-                  className={`px-2 py-1 rounded border flex items-center gap-1.5 cursor-pointer text-[11px] ${
-                    selectedAddons.includes("acko_mobile") ? 'bg-primary/10 border-primary text-foreground font-medium' : 'bg-background border-border text-muted-foreground'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedAddons.includes("acko_mobile")}
-                    onChange={() => {}}
-                    disabled={!calculatedAcko}
-                    className="rounded border-border accent-primary cursor-pointer w-3 h-3"
-                  />
-                  <span>ACKO Mobile Insurance ({calculatedAcko ? `₹${calculatedAcko.amount}` : '—'})</span>
-                </div>
-
-                {AVAILABLE_ADDONS.map(addon => {
-                  const isChecked = selectedAddons.includes(addon.id) || selectedAddons.includes(addon.name);
-                  return (
-                    <div
-                      key={addon.id}
-                      onClick={() => toggleAddon(addon.id)}
-                      className={`px-2 py-1 rounded border flex items-center gap-1.5 cursor-pointer text-[11px] ${
-                        isChecked ? 'bg-primary/10 border-primary text-foreground font-medium' : 'bg-background border-border text-muted-foreground'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        onChange={() => {}}
-                        className="rounded border-border accent-primary cursor-pointer w-3 h-3"
-                      />
-                      <span>{addon.name} (₹{addon.amount})</span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  id="header-color-theme"
-                  checked={isColorTheme}
-                  onChange={(e) => setIsColorTheme(e.target.checked)}
-                  className="w-3.5 h-3.5 text-primary accent-primary rounded border-border cursor-pointer"
-                />
-                <label htmlFor="header-color-theme" className="font-medium text-foreground cursor-pointer select-none flex items-center gap-1 text-[11px]">
-                  <Palette className="w-3 h-3 text-primary" /> Use Color Theme
-                </label>
-              </div>
-            </div>
-          </div>
-        )}
+          )}
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={handleExportJpg}
+            disabled={Boolean(exporting) || calc.schedule.length === 0}
+          >
+            {exporting === "jpg" ? <Loader2 className="h-3 w-3 animate-spin" /> : <ImageIcon className="h-3 w-3" />} JPG
+          </Button>
+          <Button
+            size="xs"
+            variant="default"
+            onClick={handleExportPdf}
+            disabled={Boolean(exporting) || calc.schedule.length === 0}
+          >
+            {exporting === "pdf" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />} PDF
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={handleShare}
+            disabled={Boolean(exporting) || calc.schedule.length === 0}
+          >
+            <Share2 className="h-3 w-3" /> Share
+          </Button>
+          <Button size="xs" variant="outline" onClick={() => window.print()} disabled={calc.schedule.length === 0}>
+            <Printer className="h-3 w-3" /> Print
+          </Button>
+        </div>
       </div>
 
-      {/* Opening / Un-generated state message */}
-      {!isGenerated ? (
-        <div className="bg-card border border-border rounded-xl p-12 text-center space-y-3">
-          <Calculator className="w-10 h-10 text-muted-foreground/40 mx-auto" />
-          <h2 className="text-sm font-bold text-foreground">Configure Loan Parameters in Header</h2>
-          <p className="text-xs text-muted-foreground max-w-sm mx-auto">
-            Please enter the loan details, tenure, and add-ons above, then click <strong>Generate Schedule</strong> to preview and print the repayment schedule.
+      {/* Classic Fixed A4 Repayment Schedule Preview */}
+      {calc.schedule.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-border bg-card/50 px-6 py-12 text-center space-y-2.5">
+          <Calculator className="h-7 w-7 mx-auto text-muted-foreground/50" />
+          <p className="text-xs font-bold text-foreground">
+            Enter Net Loan Amount &amp; Tenure in Loan Details to preview schedule
           </p>
-          <button
-            onClick={() => {
-              setUserZoom(1);
-              setIsGenerated(true);
-            }}
-            className="px-4 py-2 bg-primary text-primary-foreground font-bold rounded-lg text-xs hover:opacity-95 transition cursor-pointer inline-flex items-center gap-1.5 shadow-sm"
-          >
-            <Check className="w-4 h-4" />
-            Generate Schedule Now
-          </button>
+          <p className="text-[11px] text-muted-foreground">
+            Classic A4 layout with Auto (Closest) / Floor / Ceil zero-overpayment rounding.
+          </p>
+          <Button size="sm" onClick={() => setLoanDetailsOpen(true)}>
+            <FileText className="h-3.5 w-3.5" /> Open Loan Details
+          </Button>
         </div>
-      ) : totalItems > 0 ? (
-        /* Auto-fit + Interactive Touch Pinch-to-Zoom Schedule Preview */
+      ) : (
         <div
-          ref={containerRef}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          onTouchCancel={handleTouchEnd}
-          onWheel={handleWheel}
-          style={{
-            touchAction: isPinching || userZoom > 1.02 ? "none" : "pan-y pinch-zoom",
-          }}
-          className="w-full overflow-auto rounded-xl bg-muted/20 border border-border/60 py-3 px-2 flex justify-center items-start select-none"
+          ref={previewWrapRef}
+          className="w-full overflow-auto rounded-xl border border-border/70 bg-muted/30 py-3 px-2 flex justify-center items-start dot-grid"
         >
           <div
-            id="printable-schedule-wrapper"
             style={{
-              width: `${scaledWidth}px`,
-              height: `${scaledHeight}px`,
-              minWidth: `${scaledWidth}px`,
-              transition: isPinching ? "none" : "width 0.15s ease, height 0.15s ease",
+              width: `${Math.round(A4_WIDTH * effectiveScale)}px`,
+              minHeight: `${Math.round(A4_MIN_HEIGHT * effectiveScale)}px`,
             }}
-            className="relative shrink-0 bg-white shadow-md"
+            className="relative shrink-0 bg-white shadow-elevated"
           >
             <div
-              ref={scheduleRef}
+              ref={sheetRef}
+              id="printable-emi-sheet"
               style={{
+                width: `${A4_WIDTH}px`,
+                minHeight: `${A4_MIN_HEIGHT}px`,
                 transform: `scale(${effectiveScale})`,
                 transformOrigin: "top left",
                 position: "absolute",
                 top: 0,
                 left: 0,
-                transition: isPinching ? "none" : "transform 0.15s ease",
+                padding: "12px 20px",
+                boxSizing: "border-box",
+                border: `2px solid ${sheetBorder}`,
+                backgroundColor: "#ffffff",
+                color: "#000000",
+                fontSize: "13px",
+                ...exactPrintStyle,
               }}
-              className="fixed-a4-model bg-white text-gray-900 border p-3 space-y-2 flex flex-col justify-start"
+              className="flex flex-col justify-between gap-2"
             >
-              <div className="space-y-1.5 flex-1 flex flex-col justify-between">
-                <div>
-                  {/* Template Header Card */}
+              <div className="space-y-1.5">
+                {/* Classic Chola Header Block */}
+                <div
+                  className="relative border"
+                  style={{
+                    backgroundColor: headerBg,
+                    color: headerText,
+                    borderColor: sheetBorder,
+                    ...exactPrintStyle,
+                  }}
+                >
+                  {/* Chola One QR Code (1.5x) */}
                   <div
-                    className={`border relative ${isColorTheme ? 'bg-[#153f74] text-white border-[#153f74]' : 'bg-white text-black border-black'}`}
-                    style={isColorTheme ? { backgroundColor: '#153f74', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}
+                    className="absolute right-1.5 top-1.5 w-[96px] rounded border bg-white p-1 flex flex-col items-center justify-center text-center"
+                    style={{
+                      borderColor: isColorTheme ? "#0f2d59" : "#000000",
+                      color: isColorTheme ? "#153f74" : "#000000",
+                      ...exactPrintStyle,
+                    }}
                   >
-                    <div className={`absolute right-1 top-1 bg-white p-1 rounded border flex flex-col items-center justify-center text-center ${isColorTheme ? 'border-blue-900' : 'border-black'}`} style={{ backgroundColor: '#ffffff', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' }}>
-                      <img
-                        src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent("https://play.google.com/store/apps/details?id=io.ionic.d2c")}`}
-                        alt="Chola One App QR"
-                        crossOrigin="anonymous"
-                        className="w-[72px] h-[72px] block"
-                      />
-                      <span className={`text-[8px] font-extrabold mt-0.5 leading-none ${isColorTheme ? 'text-[#153f74]' : 'text-black'}`}>Chola One</span>
-                    </div>
-
-                    <div className={`py-3 text-center border-b flex justify-between items-center px-3 pr-20 ${isColorTheme ? 'bg-[#153f74] border-blue-800' : 'bg-white border-black'}`} style={isColorTheme ? { backgroundColor: '#0d3c6c', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}>
-                      <h2 className={`text-xs font-extrabold uppercase tracking-widest flex items-center gap-2 ${isColorTheme ? 'text-white' : 'text-black'}`}>
-                        <u>Repayment Schedule</u> {loanNo ? <span className={`border px-2 py-0.5 rounded text-[11.5px] font-bold ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`}>Loan No: {loanNo}</span> : null}
-                      </h2>
-                      <span className={`text-[9px] font-bold border px-1.5 py-0.2 rounded ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`}>
-                        Insurance Eligibility: {selectedAddons.length > 0 ? "Yes" : "No"}
-                      </span>
-                    </div>
-                    <div className={`grid grid-cols-4 divide-x py-1 px-2 text-center pr-20 ${isColorTheme ? 'bg-[#153f74] divide-blue-800 border-b border-blue-800' : 'bg-white divide-black border-b border-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}>
-                      <div>
-                        <p className={`text-[9px] font-bold uppercase tracking-wide ${isColorTheme ? 'text-white' : 'text-black'}`}>Principal Amount</p>
-                        <p className={`text-[11px] font-bold mt-0.5 ${isColorTheme ? 'text-white' : 'text-black'}`}>₹ {principal.toLocaleString('en-IN')}</p>
-                      </div>
-                      <div>
-                        <p className={`text-[9px] font-bold uppercase tracking-wide ${isColorTheme ? 'text-white' : 'text-black'}`}>Total EMIs</p>
-                        <p className={`text-[11px] font-bold mt-0.5 ${isColorTheme ? 'text-white' : 'text-black'}`}>{tenureMonths}</p>
-                      </div>
-                      <div>
-                        <p className={`text-[9px] font-bold uppercase tracking-wide ${isColorTheme ? 'text-white' : 'text-black'}`}>EMI Amount</p>
-                        <p className={`text-[11px] font-bold mt-0.5 ${isColorTheme ? 'text-white' : 'text-black'}`}>₹ {regularEmiDisplay.toLocaleString('en-IN')}</p>
-                      </div>
-                      <div>
-                        <p className={`text-[9px] font-bold uppercase tracking-wide ${isColorTheme ? 'text-white' : 'text-black'}`}>Starting Date</p>
-                        <p className={`text-[11px] font-bold mt-0.5 ${isColorTheme ? 'text-white' : 'text-black'}`}>{firstEmiDate ? formatDateToDDMMYYYY(firstEmiDate) : "—"}</p>
-                      </div>
-                    </div>
+                    <img
+                      src={buildQrSrc(CHOLA_ONE_URL)}
+                      alt="Chola One QR"
+                      crossOrigin="anonymous"
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
+                      className="h-[72px] w-[72px] object-contain"
+                    />
+                    <span className="text-[8.5px] font-extrabold leading-tight mt-0.5">Chola One</span>
                   </div>
 
-                  {/* Multi-Column Tables */}
-                  <div className="mt-1">
-                    <div className={`grid ${layoutMode === 2 ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5 mx-auto`}>
-                      {/* Column 1 */}
-                      <div className={`border ${isColorTheme ? 'border-[#153f74]' : 'border-black'} bg-white`}>
-                        <table className="w-full text-left">
-                          <thead>
-                            <tr>
-                              <th className={`py-0.5 px-1 text-center w-7 border-r font-bold ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>S.No</th>
-                              <th className={`py-0.5 px-1 text-center border-r font-bold ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>Due Date</th>
-                              <th className={`py-0.5 px-1 text-center border-r font-bold ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>Principal</th>
-                              <th className={`py-0.5 px-1 text-center font-bold ${isColorTheme ? 'text-white' : 'text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>EMI</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {col1.map((item, idx) => (
-                              <tr key={idx} className="bg-white border-b border-gray-300">
-                                <td className="py-0.5 px-1 text-center font-bold text-black border-r border-gray-300">{item.installment}</td>
-                                <td className="py-0.5 px-1 text-center font-semibold text-black border-r border-gray-300">{item.dueDate}</td>
-                                <td className="py-0.5 px-1 text-center font-bold text-black border-r border-gray-300">₹ {Math.round(item.principal).toLocaleString('en-IN')}</td>
-                                <td className="py-0.5 px-1 text-center font-bold text-black">₹ {Math.round(item.amount).toLocaleString('en-IN')}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-
-                      {/* Column 2 */}
-                      {layoutMode === 2 && (
-                        <div className={`border ${isColorTheme ? 'border-[#153f74]' : 'border-black'} bg-white`}>
-                          <table className="w-full text-left">
-                            <thead>
-                              <tr>
-                                <th className={`py-0.5 px-1 text-center w-7 border-r font-bold ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>S.No</th>
-                                <th className={`py-0.5 px-1 text-center border-r font-bold ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>Due Date</th>
-                                <th className={`py-0.5 px-1 text-center border-r font-bold ${isColorTheme ? 'border-blue-900 text-white' : 'border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>Principal</th>
-                                <th className={`py-0.5 px-1 text-center font-bold ${isColorTheme ? 'text-white' : 'text-black'}`} style={isColorTheme ? { backgroundColor: '#153f74', color: '#ffffff' } : {}}>EMI</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {col2.map((item, idx) => (
-                                <tr key={chunkSize + idx} className="bg-white border-b border-gray-300">
-                                  <td className="py-0.5 px-1 text-center font-bold text-black border-r border-gray-300">{item.installment}</td>
-                                  <td className="py-0.5 px-1 text-center font-semibold text-black border-r border-gray-300">{item.dueDate}</td>
-                                  <td className="py-0.5 px-1 text-center font-bold text-black border-r border-gray-300">₹ {Math.round(item.principal).toLocaleString('en-IN')}</td>
-                                  <td className="py-0.5 px-1 text-center font-bold text-black">₹ {Math.round(item.amount).toLocaleString('en-IN')}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
+                  <div
+                    className="py-2.5 flex items-center justify-between px-3 pr-28 border-b"
+                    style={{
+                      backgroundColor: headerSubBg,
+                      borderColor: headerDivider,
+                      ...exactPrintStyle,
+                    }}
+                  >
+                    <h2 className="text-xs font-extrabold uppercase tracking-widest flex items-center gap-2">
+                      <u>Repayment Schedule</u>
+                      {loanNo && (
+                        <span
+                          className="border px-2 py-0.5 rounded text-[11px] font-bold font-mono"
+                          style={{ borderColor: isColorTheme ? "#93c5fd" : "#000000" }}
+                        >
+                          Loan No: {loanNo}
+                        </span>
                       )}
-                    </div>
+                    </h2>
+                    <span
+                      className="text-[9px] font-bold border px-1.5 py-0.5 rounded"
+                      style={{ borderColor: isColorTheme ? "#93c5fd" : "#000000" }}
+                    >
+                      Insurance Eligibility: {addonItems.length > 0 ? "Yes" : "No"}
+                    </span>
                   </div>
 
-                  {/* Total Summary Bar */}
                   <div
-                    className={`border mt-1 py-1 px-3 flex justify-between items-center text-xs font-black ${isColorTheme ? 'bg-[#153f74] text-white border-[#153f74]' : 'bg-white text-black border-black'}`}
-                    style={isColorTheme ? { backgroundColor: '#153f74', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}
+                    className="grid grid-cols-4 divide-x py-1.5 px-2 text-center pr-28"
+                    style={{
+                      backgroundColor: headerBg,
+                      borderColor: headerDivider,
+                      ...exactPrintStyle,
+                    }}
                   >
-                    <span><u>Total Payable</u></span>
-                    <div className="flex gap-8">
-                      <span>Principal: <strong>₹ {principal.toLocaleString('en-IN')}</strong></span>
-                      <span>EMI: <strong>₹ {totalPayment.toLocaleString('en-IN')}</strong></span>
+                    <div style={{ borderColor: headerDivider }}>
+                      <p className="text-[9px] font-bold uppercase tracking-wide opacity-90">Principal Amount</p>
+                      <p className="text-[12px] font-extrabold mt-0.5 font-mono">
+                        {formatExactINR(calc.totalPrincipal, true)}
+                      </p>
                     </div>
-                  </div>
-
-                  {/* Instructions & Guidelines in Lower Part */}
-                  <div className={`instructions-section space-y-1 p-2 border text-black ${isColorTheme ? 'bg-gray-50 border-gray-300' : 'bg-white border-black'}`} style={isColorTheme ? { backgroundColor: '#f9fafb', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}>
-                    <p className="font-black uppercase tracking-wider text-black underline">
-                      Instructions &amp; Finance Guidelines / <span className="telugu-text font-bold">నిబంధనలు మరియు మార్గదర్శకాలు</span>
-                    </p>
-                    <ol className="list-decimal list-outside pl-4 space-y-2 font-medium leading-tight">
-                      <div>
-                        The device given in finance are only for consumer use and <u>only the customer is responsible</u> for loan amount, charges and emi&apos;s.<br />
-                        <span className="telugu-text text-black font-semibold">ఫైనాన్స్‌లో ఇవ్వబడిన పరికరం కేవలం వినియోగదారుల వినియోగం కోసం మాత్రమే మరియు <u>లోన్ మొత్తం, ఛార్జీలు మరియు ఈఎంఐలకు కస్టమర్ మాత్రమే బాధ్యత వహిస్తారు.</u></span>
-                      </div>
-                      <div>
-                        <strong><u>Keep amount in account before 4th of every month.</u></strong> Otherwise <strong className="underline">Rs.649/-</strong> charges should be paid extra to unlock the device. And bank may incur charges according to their own policies.<br />
-                        <span className="telugu-text text-black font-semibold"><u>ప్రతి నెలా 4వ తేదీకి ముందే ఖాతాలో తగిన మొత్తం ఉంచండి.</u> లేదంటే పరికరాన్ని అన్‌లాక్ చేయడానికి <u>రూ. 649/-</u> అదనంగా చెల్లించాలి. మరియు బ్యాంక్ నిబంధనల ప్రకారం అదనపు ఛార్జీలు పడవచ్చు.</span>
-                      </div>
-                      <div>
-                        Prevent double deductions by making payment online as an <i>advance EMI</i> before 7 days of the due date (which is by the 28th of the previous month).<br />
-                        <span className="telugu-text text-black font-semibold">డబుల్ డిడక్షన్ (రెండుసార్లు కట్ కావడం) నివారించడానికి, గడువు తేదీకి 7 రోజుల ముందే (అంటే మునుపటి నెల 28వ తేదీ నాటికి) <i>ఆన్‌లైన్‌లో అడ్వాన్స్ EMI</i> చెల్లించండి.</span>
-                      </div>
-                      <div>
-                        The device financed in Chola comes with a <u>locking mechanism</u>. If there is pending due; the functions in device will be locked and they are only retrieved only after clearing the pending dues.<br />
-                        <span className="telugu-text text-black font-semibold">చోళాలో ఫైనాన్స్ చేయబడిన పరికరం <u>లాకింగ్ మెకానిజంతో</u> వస్తుంది. బకాయి ఉంటే పరికరంలోని ఫంక్షన్‌లు లాక్ చేయబడతాయి మరియు బకాయిలన్నీ చెల్లించిన తర్వాత మాత్రమే అన్‌లాక్ చేయబడతాయి.</span>
-                      </div>
-                      <div>
-                        Chola is not responsible for any kind of theft and losing of product, and <i>the emis are not meant to be skipped</i>.<br />
-                        <span className="telugu-text text-black font-semibold">ఉత్పత్తి దొంగతనానికి లేదా పోగొట్టుకోవడానికి చోళా బాధ్యత వహించదు, మరియు <i>ఈఎంఐలను ఎట్టి పరిస్థితుల్లోనూ ఆపివేయడానికి వీలులేదు.</i></span>
-                      </div>
-                    </ol>
-                  </div>
-
-                  {/* Conditional Device Insurance / Uninsured Policy Box */}
-                  {isDeviceInsurance ? (
-                    <div className={`insurance-policy-box p-2 border flex justify-between items-center gap-2 ${isColorTheme ? 'bg-blue-50 border-blue-300 text-blue-950' : 'bg-white border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#eff6ff', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}>
-                      <div className="space-y-0.5 flex-1">
-                        <p className={`font-black uppercase tracking-wider underline flex items-center gap-1 ${isColorTheme ? 'text-blue-950' : 'text-black'}`}>
-                          <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                          Device Insurance Policy (ACKO Mobile Insurance) <span className="telugu-text font-bold">మొబైల్ ఇన్సూరెన్స్ సమాచారం</span>
-                        </p>
-                        <ul className="list-disc list-outside pl-4 space-y-0.5 font-medium leading-tight">
-                          <li>
-                            This device is secured by ACKO mobile insurance, which can be claimed for accidental damage and liquid damage.<br />
-                            <span className="telugu-text font-semibold">ఈ పరికరం ACKO మొబైల్ ఇన్సూరెన్స్ ద్వారా రక్షించబడింది, దీనిని యాక్సిడెంటల్ డ్యామేజ్ మరియు లిక్విడ్ డ్యామేజ్ కోసం క్లెయిమ్ చేయవచ్చు.</span>
-                          </li>
-                          <li>
-                            <strong><u>Strict Note:</u></strong> This plan <i>cannot be claimed for Theft cases</i> under any circumstances.<br />
-                            <span className="telugu-text font-semibold"><u>గమనిక:</u> దొంగతనం (Theft) కేసులకు ఈ ప్లాన్ <i>వర్తించదు.</i></span>
-                          </li>
-                          <li>
-                            Insurance coverage is valid for <strong>1 year</strong> and can be claimed for <strong>once</strong> only.<br />
-                            <span className="telugu-text font-semibold">ఈ ఇన్సూరెన్స్ <strong>1 సంవత్సరం</strong> వరకు మరియు కేవలం <strong>ఒకసారి</strong> మాత్రమే క్లెయిమ్ చేయడానికి చెల్లుబాటు అవుతుంది.</span>
-                          </li>
-                          <li>
-                            Insurance coverage gets completely void if the device is repaired at any service center other than an authorized service center.<br />
-                            <span className="telugu-text font-semibold">అధికారిక సర్వీస్ సెంటర్ కాకుండా ఇతర సెంటర్లలో రిపేర్ చేస్తే ఇన్సూరెన్స్ వర్తించదు.</span>
-                          </li>
-                        </ul>
-                      </div>
-                      {/* ACKO App QR Code */}
-                      <div className="bg-white p-1 rounded border border-black shrink-0 flex flex-col items-center justify-center text-center" style={{ backgroundColor: '#ffffff', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' }}>
-                        <img
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent("https://play.google.com/store/apps/details?id=com.acko.android")}`}
-                          alt="ACKO App QR"
-                          crossOrigin="anonymous"
-                          className="w-[72px] h-[72px] block"
-                        />
-                        <span className="text-[9px] font-extrabold text-black mt-0.5 leading-none">ACKO App</span>
-                      </div>
+                    <div style={{ borderColor: headerDivider }}>
+                      <p className="text-[9px] font-bold uppercase tracking-wide opacity-90">Total EMIs</p>
+                      <p className="text-[12px] font-extrabold mt-0.5 font-mono">{calc.schedule.length}</p>
                     </div>
-                  ) : (
-                    <div className={`insurance-policy-box p-2 border flex items-start gap-1.5 ${isColorTheme ? 'bg-red-50 border-red-300 text-red-950' : 'bg-white border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#fef2f2', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}>
-                      <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <div className="space-y-0.5">
-                        <p className="font-bold uppercase tracking-wider underline">
-                          Insurance Status: Not Insured / <span className="telugu-text font-bold">బీమా స్థితి: బీమా లేదు</span>
-                        </p>
-                        <p className="font-medium">
-                          <i>The financed device is not insured and not covered by policy.</i><br />
-                          <span className="telugu-text font-semibold"><i>ఫైనాన్స్ చేయబడిన పరికరానికి ఎలాంటి ఇన్సూరెన్స్ లేదా పాలసీ వర్తించదు.</i></span>
-                        </p>
-                      </div>
+                    <div style={{ borderColor: headerDivider }}>
+                      <p className="text-[9px] font-bold uppercase tracking-wide opacity-90">EMI Amount</p>
+                      <p className="text-[12px] font-extrabold mt-0.5 font-mono">
+                        {formatExactINR(calc.regularEmi, true)}
+                      </p>
                     </div>
-                  )}
-                </div>
-
-                {/* Notice Footer Only */}
-                <div className="notice-footer space-y-1 pt-0.5 border-t border-black mt-auto">
-                  <div className={`notice-content p-1 border flex items-start gap-1 ${isColorTheme ? 'bg-amber-50 border-amber-300 text-amber-950' : 'bg-white border-black text-black'}`} style={isColorTheme ? { backgroundColor: '#fffbeb', WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' } : {}}>
-                    <AlertCircle className="h-3 w-3 shrink-0 mt-0.5" />
-                    <div className="space-y-0.5 text-[11px]">
-                      <p>
-                        <strong><u>Important Notice:</u></strong> Ensure funds are deposited before the <strong>4th of every month</strong> to prevent automatic device locking and <u>Rs. 649/-</u> unlock penalty charges.
+                    <div style={{ borderColor: headerDivider }}>
+                      <p className="text-[9px] font-bold uppercase tracking-wide opacity-90">Starting Date</p>
+                      <p className="text-[12px] font-extrabold mt-0.5 font-mono">
+                        {formatDateIN(firstEmiDate, "dd/MM/yyyy")}
                       </p>
                     </div>
                   </div>
+                </div>
+
+                {/* Classic Courier Monospace Tables */}
+                <div className={`grid ${useTwoCols ? "grid-cols-2" : "grid-cols-1"} gap-1.5`}>
+                  {[col1, col2].filter((g) => g.length > 0).map((group, gi) => (
+                    <div key={gi} className="border bg-white" style={{ borderColor: sheetBorder }}>
+                      <table
+                        className="w-full border-collapse"
+                        style={{ fontFamily: "'Courier New', Courier, monospace", ...exactPrintStyle }}
+                      >
+                        <thead>
+                          <tr>
+                            {["S.No", "Due Date", "Principal", "EMI"].map((label, hi) => (
+                              <th
+                                key={label}
+                                className="text-center font-bold"
+                                style={{
+                                  width: hi === 0 ? "44px" : undefined,
+                                  fontSize: isDenseRows ? "11px" : "14px",
+                                  padding: isDenseRows ? "1px 3px" : "2px 4px",
+                                  backgroundColor: isColorTheme ? "#153f74" : "#ffffff",
+                                  color: isColorTheme ? "#ffffff" : "#000000",
+                                  border: `1px solid ${isColorTheme ? "#153f74" : "#333333"}`,
+                                  letterSpacing: "-0.3px",
+                                  ...exactPrintStyle,
+                                }}
+                              >
+                                {label}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {group.map((row) => (
+                            <tr key={row.installment} className="bg-white">
+                              <td
+                                className="text-center font-bold text-black"
+                                style={{
+                                  fontSize: isDenseRows ? "11px" : "14px",
+                                  padding: isDenseRows ? "1px 3px" : "2px 4px",
+                                  border: `1px solid ${cellBorder}`,
+                                }}
+                              >
+                                {row.installment}
+                              </td>
+                              <td
+                                className="text-center font-semibold text-black"
+                                style={{
+                                  fontSize: isDenseRows ? "11px" : "14px",
+                                  padding: isDenseRows ? "1px 3px" : "2px 4px",
+                                  border: `1px solid ${cellBorder}`,
+                                }}
+                              >
+                                {formatDateIN(row.dueDate, "dd/MM/yyyy")}
+                              </td>
+                              <td
+                                className="text-center font-bold text-black"
+                                style={{
+                                  fontSize: isDenseRows ? "11px" : "14px",
+                                  padding: isDenseRows ? "1px 3px" : "2px 4px",
+                                  border: `1px solid ${cellBorder}`,
+                                }}
+                              >
+                                ₹ {formatExactINR(row.opening, false)}
+                              </td>
+                              <td
+                                className="text-center font-bold text-black"
+                                style={{
+                                  fontSize: isDenseRows ? "11px" : "14px",
+                                  padding: isDenseRows ? "1px 3px" : "2px 4px",
+                                  border: `1px solid ${cellBorder}`,
+                                }}
+                              >
+                                ₹ {formatExactINR(row.emiAmount, false)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Classic Total Payable Bar */}
+                <div
+                  className="border py-1.5 px-3 flex justify-between items-center text-xs font-black"
+                  style={{
+                    backgroundColor: headerBg,
+                    color: headerText,
+                    borderColor: sheetBorder,
+                    ...exactPrintStyle,
+                  }}
+                >
+                  <span><u>Total Payable</u></span>
+                  <div className="flex gap-8 font-mono">
+                    <span>Principal: <strong>{formatExactINR(calc.totalPrincipal, true)}</strong></span>
+                    <span>EMI: <strong>{formatExactINR(calc.totalPayment, true)}</strong></span>
+                  </div>
+                </div>
+
+                {/* Bilingual Instructions & Finance Guidelines (EN + TE) */}
+                <div
+                  className="p-2 border text-black space-y-1"
+                  style={{
+                    backgroundColor: isColorTheme ? "#f9fafb" : "#ffffff",
+                    borderColor: isColorTheme ? "#d1d5db" : "#000000",
+                    fontSize: "10.5px",
+                    lineHeight: 1.22,
+                    ...exactPrintStyle,
+                  }}
+                >
+                  <p className="font-black uppercase tracking-wider underline">
+                    Instructions &amp; Finance Guidelines /{" "}
+                    <span className="telugu-text font-bold">నిబంధనలు మరియు మార్గదర్శకాలు</span>
+                  </p>
+                  <ol className="list-decimal list-outside pl-4 space-y-1.5 font-medium">
+                    <li>
+                      The device given in finance are only for consumer use and <u>only the customer is responsible</u>{" "}
+                      for loan amount, charges and emi&apos;s.<br />
+                      <span className="telugu-text font-semibold">
+                        ఫైనాన్స్‌లో ఇవ్వబడిన పరికరం కేవలం వినియోగదారుల వినియోగం కోసం మాత్రమే మరియు{" "}
+                        <u>లోన్ మొత్తం, ఛార్జీలు మరియు ఈఎంఐలకు కస్టమర్ మాత్రమే బాధ్యత వహిస్తారు.</u>
+                      </span>
+                    </li>
+                    <li>
+                      <strong><u>Keep amount in account before {ordinal(dueBeforeDay)} of every month.</u></strong>{" "}
+                      Otherwise <strong className="underline">Rs.649/-</strong> charges should be paid extra to unlock
+                      the device. And bank may incur charges according to their own policies.<br />
+                      <span className="telugu-text font-semibold">
+                        <u>ప్రతి నెలా {ordinal(dueBeforeDay)} తేదీకి ముందే ఖాతాలో తగిన మొత్తం ఉంచండి.</u> లేదంటే
+                        పరికరాన్ని అన్‌లాక్ చేయడానికి <u>రూ. 649/-</u> అదనంగా చెల్లించాలి. మరియు బ్యాంక్ నిబంధనల
+                        ప్రకారం అదనపు ఛార్జీలు పడవచ్చు.
+                      </span>
+                    </li>
+                    <li>
+                      Prevent double deductions by making payment online as an <i>advance EMI</i> before 7 days of the
+                      due date (which is by the <strong>{ordinal(fundBeforeDay)}</strong> of the previous month).<br />
+                      <span className="telugu-text font-semibold">
+                        డబుల్ డిడక్షన్ (రెండుసార్లు కట్ కావడం) నివారించడానికి, గడువు తేదీకి 7 రోజుల ముందే (అంటే
+                        మునుపటి నెల {ordinal(fundBeforeDay)} తేదీ నాటికి) <i>ఆన్‌లైన్‌లో అడ్వాన్స్ EMI</i> చెల్లించండి.
+                      </span>
+                    </li>
+                    <li>
+                      The device financed in Chola comes with a <u>locking mechanism</u>. If there is pending due; the
+                      functions in device will be locked and they are only retrieved only after clearing the pending
+                      dues.<br />
+                      <span className="telugu-text font-semibold">
+                        చోళాలో ఫైనాన్స్ చేయబడిన పరికరం <u>లాకింగ్ మెకానిజంతో</u> వస్తుంది. బకాయి ఉంటే పరికరంలోని
+                        ఫంక్షన్‌లు లాక్ చేయబడతాయి మరియు బకాయిలన్నీ చెల్లించిన తర్వాత మాత్రమే అన్‌లాక్ చేయబడతాయి.
+                      </span>
+                    </li>
+                    <li>
+                      Chola is not responsible for any kind of theft and losing of product, and{" "}
+                      <i>the emis are not meant to be skipped</i>.<br />
+                      <span className="telugu-text font-semibold">
+                        ఉత్పత్తి దొంగతనానికి లేదా పోగొట్టుకోవడానికి చోళా బాధ్యత వహించదు, మరియు{" "}
+                        <i>ఈఎంఐలను ఎట్టి పరిస్థితుల్లోనూ ఆపివేయడానికి వీలులేదు.</i>
+                      </span>
+                    </li>
+                  </ol>
+                </div>
+
+                {/* Conditional Device Insurance / Uninsured Box */}
+                {isDeviceInsurance ? (
+                  <div
+                    className="p-2 border flex justify-between items-center gap-2"
+                    style={{
+                      backgroundColor: isColorTheme ? "#eff6ff" : "#ffffff",
+                      borderColor: isColorTheme ? "#93c5fd" : "#000000",
+                      color: isColorTheme ? "#172554" : "#000000",
+                      fontSize: "10.5px",
+                      lineHeight: 1.22,
+                      ...exactPrintStyle,
+                    }}
+                  >
+                    <div className="space-y-0.5 flex-1">
+                      <p className="font-black uppercase tracking-wider underline flex items-center gap-1">
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        Device Insurance Policy (ACKO Mobile Insurance){" "}
+                        <span className="telugu-text font-bold">మొబైల్ ఇన్సూరెన్స్ సమాచారం</span>
+                      </p>
+                      <ul className="list-disc list-outside pl-4 space-y-0.5 font-medium">
+                        <li>
+                          This device is secured by ACKO mobile insurance, which can be claimed for accidental damage and
+                          liquid damage.<br />
+                          <span className="telugu-text font-semibold">
+                            ఈ పరికరం ACKO మొబైల్ ఇన్సూరెన్స్ ద్వారా రక్షించబడింది, దీనిని యాక్సిడెంటల్ డ్యామేజ్ మరియు
+                            లిక్విడ్ డ్యామేజ్ కోసం క్లెయిమ్ చేయవచ్చు.
+                          </span>
+                        </li>
+                        <li>
+                          <strong><u>Strict Note:</u></strong> This plan <i>cannot be claimed for Theft cases</i> under
+                          any circumstances.<br />
+                          <span className="telugu-text font-semibold">
+                            <u>గమనిక:</u> దొంగతనం (Theft) కేసులకు ఈ ప్లాన్ <i>వర్తించదు.</i>
+                          </span>
+                        </li>
+                        <li>
+                          Insurance coverage is valid for <strong>1 year</strong> and can be claimed for{" "}
+                          <strong>once</strong> only.<br />
+                          <span className="telugu-text font-semibold">
+                            ఈ ఇన్సూరెన్స్ <strong>1 సంవత్సరం</strong> వరకు మరియు కేవలం <strong>ఒకసారి</strong> మాత్రమే
+                            క్లెయిమ్ చేయడానికి చెల్లుబాటు అవుతుంది.
+                          </span>
+                        </li>
+                        <li>
+                          Insurance coverage gets completely void if the device is repaired at any service center other
+                          than an authorized service center.<br />
+                          <span className="telugu-text font-semibold">
+                            అధికారిక సర్వీస్ సెంటర్ కాకుండా ఇతర సెంటర్లలో రిపేర్ చేస్తే ఇన్సూరెన్స్ వర్తించదు.
+                          </span>
+                        </li>
+                      </ul>
+                    </div>
+                    <div className="bg-white p-1 rounded border border-black shrink-0 w-[96px] flex flex-col items-center justify-center text-center text-black">
+                      <img
+                        src={buildQrSrc(ACKO_APP_URL)}
+                        alt="ACKO App QR"
+                        crossOrigin="anonymous"
+                        onError={(e) => {
+                          e.currentTarget.style.display = "none";
+                        }}
+                        className="h-[72px] w-[72px] object-contain"
+                      />
+                      <span className="text-[8.5px] font-extrabold leading-tight mt-0.5">ACKO App</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className="p-2 border flex items-start gap-1.5"
+                    style={{
+                      backgroundColor: isColorTheme ? "#fef2f2" : "#ffffff",
+                      borderColor: isColorTheme ? "#fca5a5" : "#000000",
+                      color: isColorTheme ? "#450a0a" : "#000000",
+                      fontSize: "10.5px",
+                      lineHeight: 1.22,
+                      ...exactPrintStyle,
+                    }}
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-bold uppercase tracking-wider underline">
+                        Insurance Status: Not Insured /{" "}
+                        <span className="telugu-text font-bold">బీమా స్థితి: బీమా లేదు</span>
+                      </p>
+                      <p className="font-medium">
+                        <i>The financed device is not insured and not covered by policy.</i><br />
+                        <span className="telugu-text font-semibold">
+                          <i>ఫైనాన్స్ చేయబడిన పరికరానికి ఎలాంటి ఇన్సూరెన్స్ లేదా పాలసీ వర్తించదు.</i>
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Classic Notice Footer */}
+              <div className="pt-1 border-t border-black">
+                <div
+                  className="p-1.5 border flex items-start gap-1.5"
+                  style={{
+                    backgroundColor: isColorTheme ? "#fffbeb" : "#ffffff",
+                    borderColor: isColorTheme ? "#fcd34d" : "#000000",
+                    color: isColorTheme ? "#451a03" : "#000000",
+                    fontSize: "10.5px",
+                    lineHeight: 1.2,
+                    ...exactPrintStyle,
+                  }}
+                >
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <p>
+                    <strong><u>Important Notice:</u></strong> Ensure funds are deposited before the{" "}
+                    <strong>{ordinal(dueBeforeDay)} of every month</strong> to prevent automatic device locking and{" "}
+                    <u>Rs. 649/-</u> unlock penalty charges.
+                  </p>
                 </div>
               </div>
             </div>
           </div>
         </div>
-      ) : null}
+      )}
 
-      {/* Settings Modal */}
-      {isSettingsOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 overflow-y-auto">
-          <div className="bg-white border border-gray-400 shadow-xl max-w-sm w-full p-4 space-y-3 overflow-y-auto max-h-[90vh] animate-in fade-in zoom-in-95 text-xs">
-            <div className="flex items-center justify-between border-b border-gray-300 pb-2">
-              <h3 className="font-bold text-gray-900 flex items-center gap-1.5">
-                <Settings className="w-3.5 h-3.5 text-[#153f74]" />
-                EMI Date Configuration
-              </h3>
-              <button
-                onClick={() => setIsSettingsOpen(false)}
-                className="p-1 rounded text-gray-600 hover:bg-gray-100 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+      {/* Loan Details Dialog */}
+      <Dialog open={loanDetailsOpen} onOpenChange={setLoanDetailsOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Loan Details</DialogTitle>
+            <DialogDescription>
+              Update loan numbers, tenure, first EMI date, split rule, and add-ons.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <Label htmlFor="emi-loan-no" className="text-[11px]">Loan No.</Label>
+                <Input
+                  id="emi-loan-no"
+                  value={loanNo}
+                  onChange={(e) => setLoanNo(e.target.value)}
+                  placeholder="CDAP000127..."
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="emi-base-loan" className="text-[11px]">Net Loan (₹)</Label>
+                <Input
+                  id="emi-base-loan"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={baseLoanAmount}
+                  onChange={(e) => setBaseLoanAmount(e.target.value)}
+                  placeholder="Excl. add-ons"
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="emi-product-cost" className="text-[11px]">Product Cost (₹)</Label>
+                <Input
+                  id="emi-product-cost"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={productCost}
+                  onChange={(e) => {
+                    setProductEdited(true);
+                    setProductCost(e.target.value);
+                  }}
+                  placeholder="For ACKO slab"
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="emi-tenure" className="text-[11px]">Tenure (1–{MAX_EMI_TENURE}m)</Label>
+                <Input
+                  id="emi-tenure"
+                  type="number"
+                  min="1"
+                  max={MAX_EMI_TENURE}
+                  step="1"
+                  inputMode="numeric"
+                  value={tenureMonths}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    if (raw === "") return setTenureMonths("");
+                    const n = Math.min(MAX_EMI_TENURE, Math.max(0, Math.round(toNumber(raw, 0))));
+                    setTenureMonths(String(n));
+                  }}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="emi-first-date" className="text-[11px]">First EMI Date</Label>
+                <Input
+                  id="emi-first-date"
+                  type="date"
+                  value={firstEmiDate}
+                  onChange={(e) => setFirstEmiDate(e.target.value)}
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label className="text-[11px]">Split Rule</Label>
+                <div className="grid grid-cols-3 gap-1">
+                  {ROUNDING_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      title={opt.hint}
+                      onClick={() => handleRoundingChange(opt.id)}
+                      className={`h-8 rounded-md border px-1 text-[10px] font-bold transition-colors truncate ${
+                        roundingMode === opt.id
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-card text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {opt.id === "auto" ? "Auto" : opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
-            <div className="space-y-1">
-              <label className="font-medium text-gray-800">
-                Default EMI Day of Every Month (1 - 31)
-              </label>
-              <input
-                type="number"
-                min="1"
-                max="31"
-                value={defaultDay}
-                onWheel={(e) => e.target.blur()}
-                onChange={(e) => setDefaultDay(e.target.value)}
-                className="w-full px-3 py-1.5 bg-white border border-gray-400 rounded text-gray-900 focus:outline-none focus:ring-1 focus:ring-[#153f74]"
-              />
-            </div>
+            <div className="space-y-1.5 pt-2 border-t border-border/60">
+              <Label className="text-[11px]">Add-ons</Label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <label
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10.5px] font-semibold cursor-pointer transition-colors ${
+                    isDeviceInsurance
+                      ? "border-primary bg-primary/10 text-foreground"
+                      : "border-border bg-card text-muted-foreground"
+                  } ${!activeAcko ? "opacity-50 cursor-not-allowed" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!activeAcko}
+                    checked={isDeviceInsurance}
+                    onChange={() => toggleAddon(ACKO_ID)}
+                    className="h-3 w-3 accent-primary"
+                  />
+                  <span>ACKO ({activeAcko ? formatINR(activeAcko.amount) : "N/A"})</span>
+                </label>
 
-            <div className="flex justify-end gap-1.5 pt-2 border-t border-gray-300">
-              <button
-                onClick={() => setIsSettingsOpen(false)}
-                className="px-3 py-1.5 bg-gray-200 text-gray-800 font-medium rounded hover:bg-gray-300 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleSaveSettings}
-                className="px-3 py-1.5 bg-[#153f74] text-white font-medium rounded hover:bg-[#0d2a4e] cursor-pointer"
-              >
-                Save Settings
-              </button>
+                {AVAILABLE_ADDONS.map((addon) => {
+                  const checked = selectedAddons.includes(addon.id);
+                  return (
+                    <label
+                      key={addon.id}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10.5px] font-semibold cursor-pointer transition-colors ${
+                        checked
+                          ? "border-primary bg-primary/10 text-foreground"
+                          : "border-border bg-card text-muted-foreground"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleAddon(addon.id)}
+                        className="h-3 w-3 accent-primary"
+                      />
+                      <span>{addon.name} ({formatINR(addon.amount)})</span>
+                    </label>
+                  );
+                })}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+          <DialogFooter>
+            <Button onClick={() => setLoanDetailsOpen(false)}>Done</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Billing Day Settings Dialog */}
+      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Default EMI Billing Day</DialogTitle>
+            <DialogDescription>
+              Saved on this device. Short months (e.g. February) automatically clamp to the last valid day.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5 py-1">
+            <Label htmlFor="draft-day-input">Day of Month (1–31)</Label>
+            <Input
+              id="draft-day-input"
+              type="number"
+              min="1"
+              max="31"
+              step="1"
+              value={draftDay}
+              onChange={(e) => setDraftDay(e.target.value)}
+              className="font-mono"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSettingsOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={saveSettings}>Save Setting</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

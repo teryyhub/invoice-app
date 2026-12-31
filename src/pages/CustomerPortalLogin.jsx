@@ -1,182 +1,103 @@
-// /src/pages/CustomerPortalLogin.jsx
-// Standalone login page for the customer read-only portal.
-// Route: /portal
-// Signed-in app users skip this form and go straight to /portal/dashboard.
-
-import React, { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
-import { useAuth } from "@/lib/AuthContext";
+// src/pages/CustomerPortalLogin.jsx
+// Server-verified Customer Portal login (no plaintext password comparison, no fake sessionStorage bypass).
+import { useState } from "react";
+import { useNavigate, Link } from "react-router-dom";
+import { Loader2, LogIn, ArrowLeft, ShieldCheck } from "lucide-react";
 import { CustomerPortalUser } from "@/api/customerPortalUsers";
-import { Card, CardContent } from "@/components/ui/card";
+import { BrandLogo } from "@/components/shared/PagePrimitives";
+import ThemeToggle from "@/components/layout/ThemeToggle";
 import { Button } from "@/components/ui/button";
-import { Loader2, Eye, EyeOff, ShieldCheck, ArrowLeft } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 
 export default function CustomerPortalLogin() {
   const navigate = useNavigate();
-  const { user: authUser, isLoadingAuth } = useAuth();
-
   const [loginId, setLoginId] = useState("");
   const [password, setPassword] = useState("");
-  const [showPwd, setShowPwd] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  // Already signed in to the app, or a portal session exists -> skip the form
-  useEffect(() => {
-    if (isLoadingAuth) return;
-    let hasPortalSession = false;
-    try {
-      hasPortalSession = !!sessionStorage.getItem("portal_user");
-    } catch {}
-    if (authUser || hasPortalSession) {
-      navigate("/portal/dashboard", { replace: true });
-    }
-  }, [authUser, isLoadingAuth, navigate]);
-
-  const handleBack = () => {
-    if (authUser?.id) {
-      navigate("/dashboard", { replace: true });
-    } else {
-      navigate("/login", { replace: true });
-    }
-  };
-
-  const handleLogin = async (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    const trimmedId = loginId.trim();
-    const trimmedPassword = password.trim();
-
-    if (!trimmedId || !trimmedPassword) {
-      toast.error("Enter your Login ID and Password");
+    if (!loginId.trim() || !password) {
+      toast.error("Enter both your Login ID and password.");
       return;
     }
-
     setLoading(true);
     try {
-      const user = await CustomerPortalUser.login(trimmedId, trimmedPassword);
-      if (!user) {
-        toast.error("Invalid credentials or account not active");
+      const account = await CustomerPortalUser.login(loginId.trim(), password);
+      if (!account) {
+        toast.error("Invalid portal credentials or account inactive.");
         return;
       }
-
-      // Remove sensitive properties before storing
-      const { password: _, pin_hash: __, ...safeUser } = user;
-
-      sessionStorage.setItem("portal_user", JSON.stringify(safeUser));
+      sessionStorage.setItem("portal_user", JSON.stringify(account));
+      toast.success(`Welcome, ${account.label}!`);
       navigate("/portal/dashboard", { replace: true });
     } catch (err) {
-      toast.error("Login failed: " + err.message);
+      toast.error(err?.message || "Unable to sign in to Customer Portal.");
     } finally {
       setLoading(false);
     }
   };
 
-  // Avoid flashing the form while the session is being checked
-  if (isLoadingAuth) {
-    return (
-      <div className="min-h-screen bg-background flex items-center justify-center">
-        <Loader2 className="w-5 h-5 animate-spin text-primary" />
-      </div>
-    );
-  }
-
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-3 py-6 relative">
-      {/* Back navigation */}
-      <div className="absolute top-4 left-4">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={handleBack}
-          className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground gap-1.5 rounded-lg"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>{authUser?.id ? "Dashboard" : "Login"}</span>
-        </Button>
+    <div className="min-h-dvh flex flex-col bg-transparent text-foreground pt-safe pb-safe">
+      <div className="px-3 sm:px-6 pt-3">
+        <div className="mx-auto flex h-14 max-w-5xl items-center justify-between rounded-2xl surface-glass px-4">
+          <Link to="/"><BrandLogo size="sm" showSub /></Link>
+          <ThemeToggle />
+        </div>
       </div>
 
-      <div className="w-full max-w-[320px] space-y-3">
-        {/* Brand Header */}
-        <div className="text-center space-y-1">
-          <div className="w-9 h-9 mx-auto rounded-xl bg-primary/10 text-primary flex items-center justify-center shadow-xs">
-            <ShieldCheck className="w-5 h-5 stroke-[2.2]" />
+      <div className="flex-1 flex items-center justify-center p-4">
+        <div className="w-full max-w-sm rounded-3xl surface-glass p-7 shadow-elevated space-y-5 animate-fade-up">
+          <div className="text-center space-y-2">
+            <div className="brand-mark mx-auto flex h-12 w-12 items-center justify-center rounded-2xl">
+              <ShieldCheck className="h-6 w-6" />
+            </div>
+            <p className="eyebrow text-primary">Read-Only Access</p>
+            <h1 className="text-2xl font-extrabold tracking-[-0.03em]">Customer Portal</h1>
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              Sign in with your store-issued credentials to view invoice records.
+            </p>
           </div>
-          <h1 className="text-base font-bold tracking-tight text-foreground leading-tight">
-            Customer Portal
-          </h1>
-          <p className="text-[11px] text-muted-foreground leading-tight">
-            Sign in to view verified billing and order history
-          </p>
+
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="portal-id">Login ID</Label>
+              <Input
+                id="portal-id"
+                value={loginId}
+                onChange={(e) => setLoginId(e.target.value)}
+                placeholder="Enter your Login ID"
+                autoComplete="username"
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="portal-pass">Password</Label>
+              <Input
+                id="portal-pass"
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                autoComplete="current-password"
+                required
+              />
+            </div>
+            <Button type="submit" disabled={loading} className="w-full h-11">
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
+              Sign In to Portal
+            </Button>
+          </form>
+
+          <div className="pt-3 border-t border-border/60 text-center">
+            <Link to="/" className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground hover:text-primary">
+              <ArrowLeft className="h-3.5 w-3.5" /> Back to Home
+            </Link>
+          </div>
         </div>
-
-        {/* Form Card */}
-        <Card className="rounded-xl border-border/80 shadow-none bg-card">
-          <CardContent className="p-3.5">
-            <form onSubmit={handleLogin} className="space-y-2.5">
-              <div className="space-y-1">
-                <label
-                  htmlFor="login_id"
-                  className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block"
-                >
-                  Login ID
-                </label>
-                <input
-                  id="login_id"
-                  value={loginId}
-                  onChange={(e) => setLoginId(e.target.value)}
-                  autoComplete="username"
-                  autoFocus
-                  disabled={loading}
-                  placeholder="Enter your user ID"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-primary transition-colors disabled:opacity-50"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label
-                  htmlFor="password"
-                  className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block"
-                >
-                  Password
-                </label>
-                <div className="relative">
-                  <input
-                    id="password"
-                    type={showPwd ? "text" : "password"}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    autoComplete="current-password"
-                    disabled={loading}
-                    placeholder="Enter account password"
-                    className="w-full rounded-md border border-border bg-background pl-2.5 pr-8 py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-primary transition-colors disabled:opacity-50"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPwd((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    {showPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-              </div>
-
-              <Button
-                type="submit"
-                disabled={loading}
-                className="w-full h-8 px-3 text-xs font-semibold gap-1.5 rounded-lg shadow-none mt-1 active:scale-98 transition-transform"
-              >
-                {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-                <span>{loading ? "Signing in..." : "Sign In"}</span>
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
-
-        {/* Footer info */}
-        <p className="text-center text-[10px] text-muted-foreground leading-tight">
-          Restricted access. Contact merchant if you lack credentials.
-        </p>
       </div>
     </div>
   );

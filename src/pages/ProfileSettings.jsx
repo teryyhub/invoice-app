@@ -1,409 +1,382 @@
-import { useState, useEffect } from "react";
-import { useAuth } from "@/lib/AuthContext";
+// src/pages/ProfileSettings.jsx
+// Redesigned Profile & Security settings.
+// CRITICAL FIX: AdminPortalUsers removed from this page (moved strictly into AdminPanel!).
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
+  User,
   ShieldCheck,
   ShieldOff,
-  Lock,
   KeyRound,
-  AlertTriangle,
-  Mail,
+  Moon,
+  Sun,
+  RefreshCw,
   Loader2,
+  Database,
+  LogOut,
 } from "lucide-react";
-import { Card, CardContent } from "@/components/ui/card";
+import { useQueryClient } from "@tanstack/react-query";
+import { useAuth } from "@/lib/AuthContext";
+import { useTheme } from "@/lib/ThemeProvider";
+import { Invoice } from "@/api/invoices";
+import { VendorProfile } from "@/api/vendorProfiles";
+import { getStatus, subscribeStatus, retryFailed, syncNow } from "@/lib/sync";
+import { PageHeader, SectionCard } from "@/components/shared/PagePrimitives";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { toast } from "sonner";
-import AdminPortalUsers from "@/components/admin/AdminPortalUsers";
-
-const PinInput = ({ value, onChange, placeholder = "••••••" }) => (
-  <div className="relative">
-    <Lock className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
-    <input
-      type="password"
-      inputMode="numeric"
-      maxLength={6}
-      value={value}
-      autoComplete="off"
-      onChange={(e) => {
-        const v = e.target.value.replace(/\D/g, "");
-        if (v.length <= 6) onChange(v);
-      }}
-      placeholder={placeholder}
-      className="w-full pl-8 pr-3 py-1.5 rounded-md border border-border bg-background text-center text-sm font-mono tracking-[0.4em] outline-none focus:border-primary transition-colors"
-    />
-  </div>
-);
 
 export default function ProfileSettings() {
   const {
     user,
+    isAdmin,
     tfaProfile,
     loadTfaProfile,
     setupTfaPin,
-    verifyTfaPin,
     disableTfa,
     requestPasswordReset,
+    signOut,
   } = useAuth();
+  const { theme, setTheme } = useTheme();
+  const queryClient = useQueryClient();
+  const syncStatus = useSyncExternalStore(subscribeStatus, getStatus);
 
-  const [mode, setMode] = useState(null); // null | 'setup' | 'disable'
-  const [pin, setPin] = useState("");
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [disableOpen, setDisableOpen] = useState(false);
+  const [newPin, setNewPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [currentPin, setCurrentPin] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [fullSyncBusy, setFullSyncBusy] = useState(false);
+
+  const cachedInvoicesCount = (queryClient.getQueryData(["invoices", user?.id]) || []).length;
+  const cachedVendorsCount = (queryClient.getQueryData(["vendor-profiles", user?.id]) || []).length;
+
+  const handleFullResync = async () => {
+    setFullSyncBusy(true);
+    try {
+      const [invRows, venRows] = await Promise.all([
+        Invoice.list(10000, { forceFull: true }),
+        VendorProfile.list(500, { forceFull: true }),
+      ]);
+      queryClient.setQueryData(["invoices", user?.id], invRows);
+      queryClient.setQueryData(["vendor-profiles", user?.id], venRows);
+      toast.success(`Full re-sync complete (${invRows.length} bills, ${venRows.length} vendors).`);
+    } catch (err) {
+      toast.error(err?.message || "Full re-sync failed.");
+    } finally {
+      setFullSyncBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (user?.id) loadTfaProfile(user.id);
-  }, [user?.id]);
+  }, [user?.id, loadTfaProfile]);
 
-  const tfaEnabled = tfaProfile?.tfa_enabled ?? false;
-  const isLocked =
-    tfaProfile?.pin_locked_until &&
-    Date.now() < new Date(tfaProfile.pin_locked_until).getTime();
-  const attemptsLeft = isLocked
-    ? 0
-    : Math.max(0, 5 - (tfaProfile?.failed_tfa_attempts ?? 0));
-  const lastVerified = tfaProfile?.last_tfa_verified
-    ? new Date(tfaProfile.last_tfa_verified).toLocaleDateString(undefined, {
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-      })
-    : "Never";
-
-  const resetForm = () => {
-    setPin("");
-    setConfirmPin("");
-    setError("");
-    setMode(null);
-  };
-
-  const handleSetupSubmit = async (e) => {
+  const handleEnableTfa = async (e) => {
     e.preventDefault();
-    if (!/^\d{6}$/.test(pin)) {
-      setError("PIN must be 6 digits.");
+    if (!/^\d{6}$/.test(newPin)) {
+      toast.error("PIN must be exactly 6 digits.");
       return;
     }
-    if (pin !== confirmPin) {
-      setError("PINs do not match.");
+    if (newPin !== confirmPin) {
+      toast.error("PINs do not match.");
       return;
     }
-    setLoading(true);
-    setError("");
+    setBusy(true);
     try {
-      await setupTfaPin(pin);
-      toast.success("2FA enabled successfully.");
-      resetForm();
+      await setupTfaPin(newPin);
+      setSetupOpen(false);
+      setNewPin("");
+      setConfirmPin("");
+      toast.success("6-digit security PIN enabled.");
     } catch (err) {
-      setError(err.message);
+      toast.error(err?.message || "Could not enable 2FA PIN.");
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
-  const handleDisableSubmit = async (e) => {
+  const handleDisableTfa = async (e) => {
     e.preventDefault();
-    if (!/^\d{6}$/.test(pin)) {
-      setError("Enter 6-digit PIN.");
+    if (!/^\d{6}$/.test(currentPin)) {
+      toast.error("Enter your current 6-digit PIN.");
       return;
     }
-    setLoading(true);
-    setError("");
+    setBusy(true);
     try {
-      await verifyTfaPin(pin);
-      await disableTfa();
-      toast.success("2FA disabled.");
-      resetForm();
+      await disableTfa(currentPin);
+      setDisableOpen(false);
+      setCurrentPin("");
+      toast.success("2FA PIN disabled.");
     } catch (err) {
-      setError(err.message);
+      toast.error(err?.message || "Incorrect PIN.");
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
-  const handlePasswordRequest = async () => {
+  const handlePasswordReset = async () => {
+    if (!user?.email) {
+      toast.error("No email address associated with this account.");
+      return;
+    }
+    setResetBusy(true);
     try {
       await requestPasswordReset(user.email);
-      toast.success("Password reset link sent to your email.");
-    } catch {
-      toast.error("Failed to send reset email.");
+      toast.success(`Password reset link sent to ${user.email}.`);
+    } catch (err) {
+      toast.error(err?.message || "Failed to send reset email.");
+    } finally {
+      setResetBusy(false);
     }
   };
 
+  const userInitial = (user?.user_metadata?.full_name?.[0] || user?.email?.[0] || "M").toUpperCase();
+
   return (
-    <div className="space-y-3 max-w-4xl mx-auto">
-      {/* Page Header */}
-      <div className="flex items-center justify-between border-b border-border/60 pb-1.5">
-        <div>
-          <h1 className="text-base font-bold tracking-tight text-foreground leading-tight">
-            Security & Profile
-          </h1>
-          <p className="text-[10px] text-muted-foreground leading-none">
-            Two-factor PIN, credentials & portal users
-          </p>
-        </div>
-      </div>
+    <div className="space-y-3.5 animate-fade-up max-w-4xl">
+      <PageHeader
+        eyebrow="Account & Device"
+        title="Profile & Security"
+        description="Manage your account, appearance, 2FA security PIN, and local device sync."
+      />
 
-      {/* Security Section */}
-      <section className="space-y-2">
-        <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block px-0.5">
-          Two-Factor Authentication
-        </span>
-
-        {/* 2FA Status Card */}
-        <Card
-          className={`rounded-lg border shadow-none ${
-            tfaEnabled
-              ? "border-emerald-500/30 bg-emerald-500/5"
-              : "border-border/80 bg-card"
-          }`}
-        >
-          <CardContent className="p-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <div
-                  className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 ${
-                    tfaEnabled
-                      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                      : "bg-muted text-muted-foreground"
-                  }`}
-                >
-                  {tfaEnabled ? (
-                    <ShieldCheck className="w-4 h-4 stroke-[2.2]" />
-                  ) : (
-                    <ShieldOff className="w-4 h-4" />
-                  )}
-                </div>
-                <div className="min-w-0 leading-tight">
-                  <div className="flex items-center gap-1.5">
-                    <p className="text-xs font-bold text-foreground">
-                      Two-Factor Protection
-                    </p>
-                    <span
-                      className={`text-[9px] font-bold uppercase px-1 py-0.2 rounded leading-none ${
-                        tfaEnabled
-                          ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
-                          : "bg-muted text-muted-foreground"
-                      }`}
-                    >
-                      {tfaEnabled ? "Active" : "Disabled"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-muted-foreground truncate mt-0.5">
-                    {tfaEnabled
-                      ? `Active · Verified: ${lastVerified}`
-                      : "Account is only protected by password"}
-                  </p>
-                </div>
-              </div>
-
-              {/* Mode Triggers */}
-              {mode === null && (
-                <div className="flex items-center gap-1 shrink-0">
-                  {!tfaEnabled ? (
-                    <Button
-                      size="sm"
-                      onClick={() => setMode("setup")}
-                      className="h-6 px-2 text-[10px] font-semibold gap-1 rounded"
-                    >
-                      <KeyRound className="w-3 h-3" />
-                      Enable
-                    </Button>
-                  ) : (
-                    <>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => setMode("setup")}
-                        className="h-6 px-2 text-[10px] gap-1 rounded"
-                      >
-                        <KeyRound className="w-3 h-3" />
-                        Change PIN
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setMode("disable")}
-                        className="h-6 px-1.5 text-[10px] text-destructive hover:bg-destructive/10 rounded"
-                      >
-                        <ShieldOff className="w-3 h-3" />
-                      </Button>
-                    </>
-                  )}
-                </div>
-              )}
+      {/* Account Overview */}
+      <SectionCard title="Account">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="brand-mark flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl text-lg font-extrabold">
+              {userInitial}
             </div>
-
-            {isLocked && (
-              <div className="mt-2 flex items-center gap-1.5 text-[10px] text-destructive bg-destructive/10 border border-destructive/20 rounded p-1.5 leading-tight">
-                <AlertTriangle className="w-3 h-3 shrink-0" />
-                <span>Locked due to failed attempts. Try again in 15 minutes.</span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-base font-bold text-foreground truncate">
+                  {user?.user_metadata?.full_name || "Merchant Account"}
+                </span>
+                {isAdmin && <Badge variant="default">Admin</Badge>}
               </div>
-            )}
-          </CardContent>
-        </Card>
+              <div className="text-xs text-muted-foreground font-mono truncate">{user?.email || "—"}</div>
+            </div>
+          </div>
 
-        {/* Setup / Change PIN Form */}
-        {mode === "setup" && (
-          <Card className="rounded-lg border-border/80 shadow-none bg-card">
-            <CardContent className="p-2.5 space-y-2">
-              <div className="flex items-center justify-between pb-1 border-b border-border/50">
-                <div className="flex items-center gap-1 text-xs font-bold text-foreground">
-                  <KeyRound className="w-3.5 h-3.5 text-primary" />
-                  <span>{tfaEnabled ? "Update Security PIN" : "Setup 6-Digit PIN"}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={resetForm}
-                  className="text-[10px] text-muted-foreground hover:text-foreground"
-                >
-                  Cancel
-                </button>
-              </div>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" onClick={handlePasswordReset} disabled={resetBusy}>
+              {resetBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+              Reset Password
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => signOut()} className="text-destructive hover:text-destructive hover:bg-destructive/10">
+              <LogOut className="h-3.5 w-3.5" /> Sign Out
+            </Button>
+          </div>
+        </div>
+      </SectionCard>
 
-              <form onSubmit={handleSetupSubmit} className="space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <div className="space-y-0.5">
-                    <label className="text-[9px] font-bold uppercase tracking-wider text-muted-foreground">
-                      New 6-Digit PIN
-                    </label>
-                    <PinInput value={pin} onChange={setPin} />
-                  </div>
-                  <div className="space-y-0.5">
-                    <label className="text-[9px] font-bold uppercase tracking-wider text-muted-foreground">
-                      Confirm PIN
-                    </label>
-                    <PinInput value={confirmPin} onChange={setConfirmPin} />
-                  </div>
-                </div>
+      {/* Appearance */}
+      <SectionCard title="Appearance" description="Choose light or dark mode across web and Android.">
+        <div className="grid grid-cols-2 gap-3 max-w-sm">
+          {[
+            { id: "light", label: "Light Mode", icon: Sun },
+            { id: "dark", label: "Dark Mode", icon: Moon },
+          ].map((opt) => {
+            const Icon = opt.icon;
+            const active = theme === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTheme(opt.id)}
+                className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-xs font-bold transition-colors ${
+                  active
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </SectionCard>
 
-                {error && (
-                  <p className="text-[10px] text-destructive flex items-center gap-1">
-                    <AlertTriangle className="w-3 h-3 shrink-0" /> {error}
-                  </p>
-                )}
-
-                <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-border/50">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={resetForm}
-                    className="h-6 px-2 text-[10px]"
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    type="submit"
-                    disabled={loading || pin.length !== 6 || confirmPin.length !== 6}
-                    size="sm"
-                    className="h-6 px-3 text-[10px] font-semibold gap-1 rounded"
-                  >
-                    {loading ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <KeyRound className="w-3 h-3" />
-                    )}
-                    <span>{tfaEnabled ? "Update PIN" : "Save PIN"}</span>
-                  </Button>
-                </div>
-              </form>
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Disable Form */}
-        {mode === "disable" && (
-          <Card className="rounded-lg border-destructive/30 bg-destructive/5 shadow-none">
-            <CardContent className="p-2.5 space-y-2">
-              <div className="flex items-center justify-between pb-1 border-b border-destructive/20">
-                <div className="flex items-center gap-1 text-xs font-bold text-destructive">
-                  <ShieldOff className="w-3.5 h-3.5" />
-                  <span>Disable 2FA Confirmation</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={resetForm}
-                  className="text-[10px] text-muted-foreground hover:text-foreground"
-                >
-                  Cancel
-                </button>
-              </div>
-
-              <form onSubmit={handleDisableSubmit} className="space-y-2">
-                <div className="space-y-0.5 max-w-xs">
-                  <label className="text-[9px] font-bold uppercase tracking-wider text-muted-foreground">
-                    Current PIN
-                  </label>
-                  <PinInput value={pin} onChange={setPin} />
-                </div>
-
-                {!isLocked && attemptsLeft < 5 && attemptsLeft > 0 && (
-                  <p className="text-[10px] text-amber-600">
-                    {attemptsLeft} attempt{attemptsLeft !== 1 ? "s" : ""} remaining before lockout.
-                  </p>
-                )}
-
-                {error && (
-                  <p className="text-[10px] text-destructive flex items-center gap-1">
-                    <AlertTriangle className="w-3 h-3 shrink-0" /> {error}
-                  </p>
-                )}
-
-                <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-destructive/20">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={resetForm}
-                    className="h-6 px-2 text-[10px]"
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    type="submit"
-                    variant="destructive"
-                    disabled={loading || pin.length !== 6 || isLocked}
-                    size="sm"
-                    className="h-6 px-3 text-[10px] font-semibold gap-1 rounded"
-                  >
-                    {loading ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <ShieldOff className="w-3 h-3" />
-                    )}
-                    <span>Disable 2FA</span>
-                  </Button>
-                </div>
-              </form>
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Credentials Strip */}
-        <div className="flex items-center justify-between p-2 rounded-lg border border-border/80 bg-card">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Mail className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-            <span className="text-[11px] text-muted-foreground truncate">
-              Signed in as <span className="font-semibold text-foreground">{user?.email}</span>
+      {/* 2FA Security PIN */}
+      <SectionCard
+        title="2FA Security PIN"
+        description="Require a 6-digit PIN every 7 days (enforced across all protected routes including Admin & Invoice views)."
+        actions={
+          tfaProfile?.tfa_enabled ? (
+            <Badge variant="success">Enabled</Badge>
+          ) : (
+            <Badge variant="secondary">Off</Badge>
+          )
+        }
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 text-xs text-muted-foreground">
+            <User className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+            <span>
+              {tfaProfile?.tfa_enabled
+                ? "Your workspace is protected by a 6-digit PIN. Enter your current PIN to disable."
+                : "Enable a 6-digit PIN to add an extra lock layer on shared phones or browsers."}
             </span>
           </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handlePasswordRequest}
-            className="h-6 px-2 text-[10px] text-destructive hover:bg-destructive/10 font-semibold rounded shrink-0"
-          >
-            Reset Password
-          </Button>
+          {tfaProfile?.tfa_enabled ? (
+            <Button
+              size="sm"
+              variant="destructive"
+              aria-label="Disable 2FA PIN"
+              onClick={() => setDisableOpen(true)}
+            >
+              <ShieldOff className="h-3.5 w-3.5" /> Disable PIN
+            </Button>
+          ) : (
+            <Button size="sm" onClick={() => setSetupOpen(true)}>
+              <ShieldCheck className="h-3.5 w-3.5" /> Enable PIN
+            </Button>
+          )}
         </div>
-      </section>
+      </SectionCard>
 
-      {/* Customer Portal Management Section */}
-      <section className="space-y-1.5 pt-1">
-        <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block px-0.5">
-          Customer Portal Access
-        </span>
-        <AdminPortalUsers />
-      </section>
+      {/* Low-Egress Device Storage & Sync */}
+      <SectionCard
+        title="Device Cache & Low-Egress Sync"
+        description="Invoices and vendors stay cached on-device. Automatic background checks pull only changed rows every 15 minutes."
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="rounded-lg border border-border bg-muted/40 p-2.5">
+              <div className="text-[10px] font-bold uppercase text-muted-foreground">Status</div>
+              <div className="mt-0.5 font-bold flex items-center gap-1.5">
+                <Database className="h-3.5 w-3.5 text-primary" />
+                {syncStatus.online ? "Online" : "Offline"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-border bg-muted/40 p-2.5">
+              <div className="text-[10px] font-bold uppercase text-muted-foreground">Cached Bills</div>
+              <div className="mt-0.5 font-bold font-mono">{cachedInvoicesCount}</div>
+            </div>
+            <div className="rounded-lg border border-border bg-muted/40 p-2.5">
+              <div className="text-[10px] font-bold uppercase text-muted-foreground">Cached Vendors</div>
+              <div className="mt-0.5 font-bold font-mono">{cachedVendorsCount}</div>
+            </div>
+            <div className="rounded-lg border border-border bg-muted/40 p-2.5">
+              <div className="text-[10px] font-bold uppercase text-muted-foreground">Queue / Failed</div>
+              <div className="mt-0.5 font-bold font-mono">
+                {syncStatus.pending} / <span className={syncStatus.failed > 0 ? "text-destructive" : ""}>{syncStatus.failed}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-muted-foreground">
+              {syncStatus.lastSyncAt
+                ? `Last checked: ${new Date(syncStatus.lastSyncAt).toLocaleTimeString()} · ${syncStatus.lastDeltaCount || 0} row(s) updated`
+                : "Not delta-synced in this session yet"}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {syncStatus.failed > 0 && (
+                <Button size="xs" variant="destructive" onClick={retryFailed}>Retry Failed</Button>
+              )}
+              <Button size="xs" variant="outline" onClick={() => syncNow({ force: true })} disabled={syncStatus.syncing || fullSyncBusy}>
+                <RefreshCw className={`h-3.5 w-3.5 ${syncStatus.syncing ? "animate-spin" : ""}`} /> Check Updates (Delta)
+              </Button>
+              <Button size="xs" variant="secondary" onClick={handleFullResync} disabled={fullSyncBusy || syncStatus.syncing}>
+                {fullSyncBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Full Re-sync
+              </Button>
+            </div>
+          </div>
+        </div>
+      </SectionCard>
+
+      {/* Setup 2FA Dialog */}
+      <Dialog open={setupOpen} onOpenChange={setSetupOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Enable 6-Digit Security PIN</DialogTitle>
+            <DialogDescription>Choose a PIN you will remember. It is verified before unlocking your account.</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleEnableTfa} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="setup-pin">New 6-digit PIN</Label>
+              <Input
+                id="setup-pin"
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="••••••"
+                className="font-mono tracking-[0.4em] text-center text-lg"
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="confirm-pin">Confirm PIN</Label>
+              <Input
+                id="confirm-pin"
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={confirmPin}
+                onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="••••••"
+                className="font-mono tracking-[0.4em] text-center text-lg"
+                required
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setSetupOpen(false)}>Cancel</Button>
+              <Button type="submit" disabled={busy || newPin.length !== 6}>
+                {busy && <Loader2 className="h-4 w-4 animate-spin" />} Enable PIN
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Disable 2FA Dialog */}
+      <Dialog open={disableOpen} onOpenChange={setDisableOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Disable Security PIN</DialogTitle>
+            <DialogDescription>Confirm your current 6-digit PIN to turn off 2FA lock.</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleDisableTfa} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="current-pin">Current 6-digit PIN</Label>
+              <Input
+                id="current-pin"
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={currentPin}
+                onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="••••••"
+                className="font-mono tracking-[0.4em] text-center text-lg"
+                required
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setDisableOpen(false)}>Cancel</Button>
+              <Button type="submit" variant="destructive" disabled={busy || currentPin.length !== 6}>
+                {busy && <Loader2 className="h-4 w-4 animate-spin" />} Disable PIN
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

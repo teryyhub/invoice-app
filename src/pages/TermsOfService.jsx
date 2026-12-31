@@ -1,93 +1,80 @@
 // src/pages/TermsOfService.jsx
 import { Link } from "react-router-dom";
-import { FileText, ArrowLeft } from "lucide-react";
+import { ArrowLeft, FileText } from "lucide-react";
+import { useAuth } from "@/lib/AuthContext";
+import { SectionCard } from "@/components/shared/PagePrimitives";
+import { Button } from "@/components/ui/button";
 
 export default function TermsOfService() {
+  const { user } = useAuth();
+
   return (
-    <div className="min-h-screen bg-background text-foreground px-4 py-8">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <div className="flex items-center justify-between border-b border-border pb-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-primary text-primary-foreground flex items-center justify-center">
-              <FileText className="w-4 h-4" />
-            </div>
-            <div>
-              <h1 className="text-lg font-bold tracking-tight">CM Invoice — Terms of Service</h1>
-              <p className="text-xs text-muted-foreground">Last updated: November 2026</p>
-            </div>
-          </div>
-          <Link
-            to="/login"
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            Back to Sign In
+    <div className="max-w-3xl mx-auto space-y-5 animate-fade-up">
+      <div className="flex items-center justify-between">
+        <Button asChild variant="ghost" size="sm">
+          <Link to={user ? "/dashboard" : "/"}>
+            <ArrowLeft className="h-4 w-4" /> Back
           </Link>
-        </div>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">1. Acceptance of Terms</h2>
-          <p>
-            By accessing or using CM Invoice (<span className="text-foreground font-medium">https://sivacholainvoices.vercel.app/</span>{" "}
-            or the CM Invoice Android application), you agree to be bound by these Terms of Service. If you do
-            not agree with these terms, please discontinue use of the application.
-          </p>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">2. Description of Service</h2>
-          <p>
-            CM Invoice provides digital GST invoicing, customer ledger tracking, sales reporting, and consumer
-            durable EMI &amp; incentive calculation tools for authorized merchants and retail staff.
-          </p>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">3. User Accounts &amp; Responsibilities</h2>
-          <ul className="list-disc pl-5 space-y-1">
-            <li>You are responsible for maintaining the confidentiality of your login credentials and security PIN.</li>
-            <li>
-              You are solely responsible for the accuracy of GST numbers, tax rates, invoice amounts, IMEI/serial
-              numbers, and customer details entered into the system.
-            </li>
-            <li>You agree not to misuse the platform, attempt unauthorized access, or disrupt service availability.</li>
-          </ul>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">4. Financial &amp; EMI Calculations</h2>
-          <p>
-            EMI schedules, insurance eligibility indicators, and sales incentive calculations provided within CM
-            Invoice are informational estimation tools. Final loan approval, disbursement, and scheme terms remain
-            subject to the respective finance provider&apos;s official policies.
-          </p>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">5. Limitation of Liability</h2>
-          <p>
-            CM Invoice is provided on an &quot;as-is&quot; and &quot;as-available&quot; basis. To the maximum extent permitted by
-            law, we are not liable for indirect, incidental, or consequential damages resulting from data entry
-            errors, network interruptions, or third-party service outages.
-          </p>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">6. Changes to Terms</h2>
-          <p>
-            We may update these Terms of Service periodically to reflect feature updates or compliance
-            requirements. Continued use of CM Invoice after changes are posted constitutes acceptance of the
-            revised terms.
-          </p>
-        </section>
-
-        <div className="pt-4 border-t border-border flex items-center justify-between text-xs text-muted-foreground">
-          <span>© {new Date().getFullYear()} CM Invoice</span>
-          <Link to="/privacypolicy" className="text-primary hover:underline">
-            Privacy Policy
-          </Link>
-        </div>
+        </Button>
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-primary">
+          <FileText className="h-4 w-4" /> Terms of Service
+        </span>
       </div>
+
+      <SectionCard
+        title="CM Invoice — Terms of Service"
+        description="Effective date: December 2026"
+      >
+        <div className="space-y-4 text-sm text-muted-foreground leading-relaxed">
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">1. Authorized Use</h3>
+            <p>
+              CM Invoice is provided to authorized retail dealers and finance partners for invoice generation,
+              EMI schedule preparation, incentive simulation, and business analytics. You are responsible for
+              verifying extracted Delivery Order fields, GSTINs, HSN codes, and final tax amounts before issuing bills.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">2. Account Responsibility</h3>
+            <p>
+              Keep your login credentials and optional 6-digit security PIN confidential. Do not share administrator
+              access or customer portal credentials outside authorized personnel.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">3. Accuracy of Calculations</h3>
+            <p>
+              Incentive simulations and EMI schedules are planning aids based on configured slab rules and entered
+              principal amounts. Final payouts and lender repayment schedules remain governed by your official
+              finance partner agreements.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">4. Governing Law &amp; Jurisdiction</h3>
+            <p>
+              These terms are governed by the laws of India. Any disputes are subject to the exclusive jurisdiction
+              of the competent courts in the merchant&apos;s operating jurisdiction.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">5. Contact</h3>
+            <p>
+              Questions about these terms can be sent to{" "}
+              <a
+                href="mailto:sivp1401@gmail.com"
+                className="font-semibold text-primary hover:underline"
+              >
+                sivp1401@gmail.com
+              </a>
+              .
+            </p>
+          </section>
+        </div>
+      </SectionCard>
     </div>
   );
 }

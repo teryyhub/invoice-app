@@ -1,231 +1,143 @@
-// /src/components/admin/AdminPortalUsers.jsx
-// Drop this inside your existing Settings or UserManagement page.
-// Admin can create, activate/deactivate, and delete portal login accounts.
-
-import React, { useState } from "react";
+// src/components/admin/AdminPortalUsers.jsx
+// Strictly admin-gated management for Customer Portal accounts (server RPC backed).
+import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Plus, Trash2, Power, Loader2, Users } from "lucide-react";
 import { CustomerPortalUser } from "@/api/customerPortalUsers";
-import { Card, CardContent } from "@/components/ui/card";
+import { useAuth } from "@/lib/AuthContext";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { Plus, Trash2, Eye, EyeOff, Loader2, ToggleLeft, ToggleRight, ShieldCheck } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 
-function AddUserForm({ onSave, onCancel, isSaving }) {
-  const [form,    setForm]    = useState({ login_id: "", password: "", label: "" });
-  const [showPwd, setShowPwd] = useState(false);
-
-  const handleSubmit = () => {
-    if (!form.login_id.trim() || !form.password.trim()) {
-      toast.error("Login ID and Password are required");
-      return;
-    }
-    onSave(form);
-  };
-
-  return (
-    <div className="space-y-4">
-      <div className="space-y-2">
-        <Label>Display Name / Label</Label>
-        <Input
-          value={form.label}
-          onChange={e => setForm(p => ({ ...p, label: e.target.value }))}
-          placeholder="e.g. Branch Manager"
-        />
-        <p className="text-xs text-muted-foreground">Shown at top of the portal after login.</p>
-      </div>
-      <div className="space-y-2">
-        <Label>Login ID *</Label>
-        <Input
-          value={form.login_id}
-          onChange={e => setForm(p => ({ ...p, login_id: e.target.value }))}
-          placeholder="e.g. branch01"
-          autoComplete="off"
-        />
-      </div>
-      <div className="space-y-2">
-        <Label>Password *</Label>
-        <div className="relative">
-          <Input
-            type={showPwd ? "text" : "password"}
-            value={form.password}
-            onChange={e => setForm(p => ({ ...p, password: e.target.value }))}
-            autoComplete="new-password"
-            className="pr-10"
-          />
-          <button
-            type="button"
-            onClick={() => setShowPwd(v => !v)}
-            className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-          >
-            {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-          </button>
-        </div>
-      </div>
-      <DialogFooter className="gap-2 pt-2">
-        <Button variant="outline" onClick={onCancel} disabled={isSaving}>Cancel</Button>
-        <Button onClick={handleSubmit} disabled={isSaving} className="gap-2">
-          {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
-          Create Account
-        </Button>
-      </DialogFooter>
-    </div>
-  );
-}
-
 export default function AdminPortalUsers() {
+  const { isAdmin } = useAuth();
   const queryClient = useQueryClient();
-  const [addOpen,        setAddOpen]        = useState(false);
-  const [deleteConfirm,  setDeleteConfirm]  = useState(null);
+  const [loginId, setLoginId] = useState("");
+  const [password, setPassword] = useState("");
+  const [label, setLabel] = useState("");
 
-  const { data: users = [], isLoading } = useQuery({
+  const { data: users = [], isLoading, isError, error } = useQuery({
     queryKey: ["portal-users"],
-    queryFn: CustomerPortalUser.list,
+    queryFn: () => CustomerPortalUser.list(),
+    enabled: isAdmin,
   });
 
   const createMutation = useMutation({
-    mutationFn: (data) => CustomerPortalUser.create(data),
+    mutationFn: () => CustomerPortalUser.create({ login_id: loginId, password, label }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["portal-users"] });
-      setAddOpen(false);
-      toast.success("Portal account created");
+      setLoginId("");
+      setPassword("");
+      setLabel("");
+      toast.success("Portal account created.");
     },
-    onError: (err) => toast.error("Failed: " + err.message),
+    onError: (err) => toast.error(err?.message || "Failed to create portal account."),
   });
 
   const toggleMutation = useMutation({
-    mutationFn: ({ id, is_active }) => CustomerPortalUser.setActive(id, is_active),
+    mutationFn: ({ id, active }) => CustomerPortalUser.setActive(id, active),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["portal-users"] }),
-    onError: (err) => toast.error("Failed: " + err.message),
+    onError: (err) => toast.error(err?.message || "Failed to update account."),
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id) => CustomerPortalUser.delete(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["portal-users"] });
-      setDeleteConfirm(null);
-      toast.success("Account deleted");
+      toast.success("Portal account deleted.");
     },
-    onError: (err) => toast.error("Failed: " + err.message),
+    onError: (err) => toast.error(err?.message || "Failed to delete account."),
   });
 
+  if (!isAdmin) return null;
+
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-lg font-bold text-foreground flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-primary" />
-            Customer Portal Access
-          </h2>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            Manage who can log in to the read-only customer portal at{" "}
-            <span className="font-mono text-xs bg-muted px-1 py-0.5 rounded">/portal</span>
-          </p>
+    <div className="space-y-5">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!loginId.trim() || password.length < 8) {
+            toast.error("Login ID is required and password must be at least 8 characters.");
+            return;
+          }
+          createMutation.mutate();
+        }}
+        className="grid grid-cols-1 sm:grid-cols-4 gap-3 rounded-xl border border-border bg-muted/30 p-4 items-end"
+      >
+        <div className="space-y-1">
+          <Label htmlFor="pu-login">Login ID</Label>
+          <Input id="pu-login" value={loginId} onChange={(e) => setLoginId(e.target.value)} placeholder="store_01" required />
         </div>
-        <Button size="sm" onClick={() => setAddOpen(true)} className="gap-2 shrink-0">
-          <Plus className="w-4 h-4" />Add Account
+        <div className="space-y-1">
+          <Label htmlFor="pu-label">Display Label</Label>
+          <Input id="pu-label" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Main Branch" />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="pu-pass">Password (8+ chars)</Label>
+          <Input id="pu-pass" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" minLength={8} required />
+        </div>
+        <Button type="submit" disabled={createMutation.isPending}>
+          {createMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+          Add Account
         </Button>
-      </div>
+      </form>
 
       {isLoading ? (
-        <div className="flex justify-center py-8">
-          <Loader2 className="w-6 h-6 animate-spin text-primary" />
-        </div>
+        <p className="text-xs text-muted-foreground">Loading portal accounts…</p>
+      ) : isError ? (
+        <p className="text-xs text-destructive">{error?.message || "Failed to load portal accounts."}</p>
       ) : users.length === 0 ? (
-        <Card className="border-dashed">
-          <CardContent className="p-8 text-center">
-            <p className="text-muted-foreground text-sm">No portal accounts yet.</p>
-            <Button size="sm" onClick={() => setAddOpen(true)} className="mt-3 gap-2">
-              <Plus className="w-4 h-4" />Create First Account
-            </Button>
-          </CardContent>
-        </Card>
+        <div className="rounded-xl border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
+          <Users className="h-6 w-6 mx-auto mb-2 opacity-50" />
+          No customer portal accounts created yet.
+        </div>
       ) : (
-        <div className="space-y-2">
-          {users.map(u => (
-            <Card key={u.id}>
-              <CardContent className="p-4">
-                <div className="flex items-center justify-between gap-3 flex-wrap">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <p className="font-semibold text-sm truncate">
-                        {u.label || u.login_id}
-                      </p>
-                      <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
-                        u.is_active
-                          ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
-                          : "bg-muted text-muted-foreground"
-                      }`}>
-                        {u.is_active ? "Active" : "Inactive"}
-                      </span>
-                    </div>
-                    <p className="text-xs text-muted-foreground font-mono mt-0.5">
-                      Login ID: {u.login_id}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
+        <div className="overflow-x-auto rounded-xl border border-border">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-border bg-muted/50 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                <th className="py-2.5 px-4">Login ID</th>
+                <th className="py-2.5 px-3">Label</th>
+                <th className="py-2.5 px-3">Status</th>
+                <th className="py-2.5 px-4 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/60">
+              {users.map((u) => (
+                <tr key={u.id}>
+                  <td className="py-2.5 px-4 font-mono font-semibold">{u.login_id}</td>
+                  <td className="py-2.5 px-3 text-muted-foreground">{u.label || "—"}</td>
+                  <td className="py-2.5 px-3">
+                    <Badge variant={u.is_active ? "success" : "secondary"}>
+                      {u.is_active ? "Active" : "Disabled"}
+                    </Badge>
+                  </td>
+                  <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1">
                     <Button
+                      size="icon-xs"
                       variant="ghost"
-                      size="sm"
-                      onClick={() => toggleMutation.mutate({ id: u.id, is_active: !u.is_active })}
-                      disabled={toggleMutation.isPending}
-                      className="gap-1 text-xs"
+                      title={u.is_active ? "Disable" : "Activate"}
+                      onClick={() => toggleMutation.mutate({ id: u.id, active: !u.is_active })}
                     >
-                      {u.is_active
-                        ? <><ToggleRight className="w-4 h-4 text-green-600" />Deactivate</>
-                        : <><ToggleLeft  className="w-4 h-4" />Activate</>}
+                      <Power className="h-3.5 w-3.5" />
                     </Button>
                     <Button
+                      size="icon-xs"
                       variant="ghost"
-                      size="sm"
-                      className="text-destructive hover:text-destructive"
-                      onClick={() => setDeleteConfirm(u)}
+                      title="Delete"
+                      onClick={() => deleteMutation.mutate(u.id)}
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </Button>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
-
-      {/* Add dialog */}
-      <Dialog open={addOpen} onOpenChange={setAddOpen}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader><DialogTitle>Create Portal Account</DialogTitle></DialogHeader>
-          <AddUserForm
-            onSave={(data) => createMutation.mutate(data)}
-            onCancel={() => setAddOpen(false)}
-            isSaving={createMutation.isPending}
-          />
-        </DialogContent>
-      </Dialog>
-
-      {/* Delete confirm */}
-      <Dialog open={!!deleteConfirm} onOpenChange={() => setDeleteConfirm(null)}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader><DialogTitle>Delete Account?</DialogTitle></DialogHeader>
-          <p className="text-sm text-muted-foreground">
-            Delete portal account{" "}
-            <span className="font-semibold text-foreground font-mono">{deleteConfirm?.login_id}</span>?
-            This cannot be undone.
-          </p>
-          <DialogFooter className="gap-2 pt-2">
-            <Button variant="outline" onClick={() => setDeleteConfirm(null)}>Cancel</Button>
-            <Button
-              variant="destructive"
-              onClick={() => deleteMutation.mutate(deleteConfirm.id)}
-              disabled={deleteMutation.isPending}
-            >
-              {deleteMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : "Delete"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

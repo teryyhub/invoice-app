@@ -1,311 +1,445 @@
 // src/pages/Dashboard.jsx
-import React, { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { format, isValid } from "date-fns";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  FileText,
-  Upload,
+  FilePlus2,
+  Receipt,
   IndianRupee,
-  ChevronRight,
-  AlertCircle,
-  ArrowUpRight,
-  RotateCw,
-  ShieldCheck,
+  PackagePlus,
   TrendingUp,
+  RefreshCw,
+  ArrowRight,
+  Store,
+  Calculator,
+  FileBarChart2,
 } from "lucide-react";
-
+import { startOfMonth, endOfMonth, subMonths, isWithinInterval } from "date-fns";
 import { Invoice } from "@/api/invoices";
 import { VendorProfile } from "@/api/vendorProfiles";
 import { useAuth } from "@/lib/AuthContext";
+import { parseAddons } from "@/lib/addons";
+import { formatINR, toNumber } from "@/lib/domain/gst";
+import { formatDateIN, getInvoiceDateObj, getInvoiceTimestamp } from "@/lib/domain/dates";
+import { buildVendorLookup, resolveInvoiceVendor } from "@/lib/domain/vendor";
 import IncentiveBanner from "@/components/dashboard/IncentiveBanner";
-import { Card, CardContent } from "@/components/ui/card";
+import {
+  PageHeader,
+  StatCard,
+  SectionCard,
+  EmptyState,
+  ErrorState,
+  LoadingScreen,
+} from "@/components/shared/PagePrimitives";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 
-const formatCurrency = (val = 0) =>
-  `₹${Number(val).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+const PERIODS = [
+  { id: "this_month", label: "This Month" },
+  { id: "last_month", label: "Last Month" },
+  { id: "all", label: "All Time" },
+];
 
 export default function Dashboard() {
   const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const [period, setPeriod] = useState("this_month");
+  const [syncingDelta, setSyncingDelta] = useState(false);
 
   const {
     data: invoices = [],
-    isLoading: loadingInvoices,
-    isFetching: fetchingInvoices,
-    refetch: refetchInvoices,
+    isLoading: loadingInv,
+    isFetching: fetchingInv,
+    isError: errorInv,
+    error: invError,
+    refetch: refetchInv,
   } = useQuery({
-    queryKey: ["dashboard-invoices", user?.id],
-    queryFn: () => Invoice.list(99999),
+    queryKey: ["invoices", user?.id],
+    queryFn: () => Invoice.list(10000),
     enabled: !!user?.id,
-    staleTime: 5 * 60 * 1000,
-    refetchOnWindowFocus: false,
+    staleTime: Infinity,
   });
 
   const {
-    data: vendor,
-    isLoading: loadingVendor,
-    refetch: refetchVendor,
+    data: vendors = [],
+    isLoading: loadingVendors,
+    isFetching: fetchingVendors,
+    refetch: refetchVendors,
   } = useQuery({
-    queryKey: ["vendor", user?.id],
-    queryFn: async () => {
-      const list = await VendorProfile.list(1);
-      return list?.[0] || null;
-    },
+    queryKey: ["vendor-profiles", user?.id],
+    queryFn: () => VendorProfile.list(500),
     enabled: !!user?.id,
-    staleTime: 15 * 60 * 1000,
-    refetchOnWindowFocus: false,
+    staleTime: Infinity,
   });
 
-  const isLoading = loadingInvoices || loadingVendor;
-
-  const handleRefresh = () => {
-    refetchInvoices();
-    refetchVendor();
+  const handleDeltaRefresh = async () => {
+    setSyncingDelta(true);
+    try {
+      const [invRows, venRows] = await Promise.all([
+        Invoice.list(10000, { delta: true }),
+        VendorProfile.list(500, { delta: true }),
+      ]);
+      queryClient.setQueryData(["invoices", user?.id], invRows);
+      queryClient.setQueryData(["vendor-profiles", user?.id], venRows);
+    } finally {
+      setSyncingDelta(false);
+    }
   };
 
-  const {
-    currentMonth,
-    monthInvoices,
-    monthInvoicesCount,
-    totalAddonsRevenue,
-    rpc,
-    crossSalePercentage,
-  } = useMemo(() => {
-    const monthStr = format(new Date(), "MMM yyyy");
-    const currentMonthList = [];
-    let count = 0;
+  const vendorLookup = useMemo(() => buildVendorLookup(vendors), [vendors]);
+
+  const filtered = useMemo(() => {
+    const now = new Date();
+    if (period === "all") return invoices;
+    const range =
+      period === "this_month"
+        ? { start: startOfMonth(now), end: endOfMonth(now) }
+        : { start: startOfMonth(subMonths(now, 1)), end: endOfMonth(subMonths(now, 1)) };
+
+    return invoices.filter((inv) => {
+      const d = getInvoiceDateObj(inv);
+      if (!d) return false;
+      return isWithinInterval(d, range);
+    });
+  }, [invoices, period]);
+
+  const metrics = useMemo(() => {
+    let sales = 0;
+    let addonsRev = 0;
     let addonsCount = 0;
-    let addonsRevenue = 0;
+    const addonBuckets = {};
 
-    for (let i = 0; i < invoices.length; i++) {
-      const inv = invoices[i];
-      const dateVal = inv.invoice_date || inv.created_at;
-      const parsed = dateVal ? new Date(dateVal) : null;
-      if (parsed && isValid(parsed) && format(parsed, "MMM yyyy") === monthStr) {
-        currentMonthList.push(inv);
-        count++;
-
-        if (inv.addons && Array.isArray(inv.addons)) {
-          inv.addons.forEach((addon) => {
-            addonsCount++;
-            addonsRevenue += Number(addon.amount) || 0;
-          });
-        }
+    for (const inv of filtered) {
+      sales += toNumber(inv?.grand_total, 0);
+      const list = parseAddons(inv?.addons, { fallbackProductPrice: toNumber(inv?.product_price, 0) });
+      addonsCount += list.length;
+      for (const a of list) {
+        const amt = toNumber(a.amount, 0);
+        addonsRev += amt;
+        const key = a.name || a.id;
+        if (!addonBuckets[key]) addonBuckets[key] = { name: key, count: 0, revenue: 0 };
+        addonBuckets[key].count += 1;
+        addonBuckets[key].revenue += amt;
       }
     }
 
-    const calculatedRpc = count > 0 ? addonsRevenue / count : 0;
-    const calculatedCrossSale = count > 0 ? (addonsCount / count) * 100 : 0;
+    const count = filtered.length;
+    const overallRpc = count > 0 ? addonsRev / count : 0;
+    const csPct = count > 0 ? (addonsCount / count) * 100 : 0;
+    const avgTicket = count > 0 ? sales / count : 0;
+    const topAddons = Object.values(addonBuckets).sort((a, b) => b.revenue - a.revenue);
+    return { sales, addonsRev, addonsCount, count, overallRpc, csPct, avgTicket, topAddons };
+  }, [filtered]);
 
-    return {
-      currentMonth: monthStr,
-      monthInvoices: currentMonthList,
-      monthInvoicesCount: count,
-      totalAddonsRevenue: addonsRevenue,
-      rpc: calculatedRpc,
-      crossSalePercentage: calculatedCrossSale,
-    };
-  }, [invoices]);
+  // Sort strictly by invoice_date DESC (never created_at!)
+  const recentInvoices = useMemo(() => {
+    return [...filtered]
+      .sort((a, b) => {
+        const ta = getInvoiceTimestamp(a);
+        const tb = getInvoiceTimestamp(b);
+        return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+      })
+      .slice(0, 8);
+  }, [filtered]);
 
-  if (isLoading) {
+  const periodLabel = PERIODS.find((p) => p.id === period)?.label || "This Month";
+  const displayName = user?.user_metadata?.full_name || user?.email?.split("@")[0] || "Merchant";
+  const isRefreshing = fetchingInv || fetchingVendors || syncingDelta;
+
+  if (loadingInv || loadingVendors) {
+    return <LoadingScreen label="Loading dashboard metrics..." />;
+  }
+
+  if (errorInv) {
     return (
-      <div className="flex items-center justify-center py-12">
-        <div className="w-5 h-5 border-2 border-[#004C8F]/20 border-t-[#004C8F] rounded-full animate-spin" />
-      </div>
+      <ErrorState
+        title="Unable to load dashboard"
+        message={invError?.message || "Please check your connection and try again."}
+        onRetry={() => {
+          refetchInv();
+          refetchVendors();
+        }}
+      />
     );
   }
 
   return (
-    <div className="space-y-2.5 max-w-5xl mx-auto pb-6">
-      {/* Header & Slim Action Tabs */}
-      <div className="flex items-center justify-between border-b border-border/60 pb-1.5 gap-2">
-        <div>
-          <h1 className="text-xs font-bold tracking-tight text-foreground">Dashboard Overview</h1>
-        </div>
-
-        <div className="flex items-center gap-1 shrink-0">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={handleRefresh}
-            disabled={fetchingInvoices}
-            className="h-7 w-7 p-0 rounded text-muted-foreground hover:text-foreground cursor-pointer"
-            title="Sync data"
-          >
-            <RotateCw className={`w-4 h-4 ${fetchingInvoices ? "animate-spin" : ""}`} />
-          </Button>
-
-          <Link to="/invoices">
-            <Button type="button" variant="outline" size="md" className="h-6 px-2 text-[13px] font-semibold gap-1 rounded shadow-none">
-              <FileText className="w-3 h-3 text-[#004C8F]" />
-              Bills
+    <div className="space-y-3.5 animate-fade-up">
+      <PageHeader
+        title={`Welcome back, ${displayName}`}
+        actions={
+          <>
+            <div className="inline-flex rounded-lg border border-border/80 bg-card/80 backdrop-blur-md p-0.5 shadow-soft">
+              {PERIODS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setPeriod(p.id)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition-all ${
+                    period === p.id
+                      ? "bg-primary text-primary-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="Refresh dashboard"
+              onClick={handleDeltaRefresh}
+              disabled={isRefreshing}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
             </Button>
-          </Link>
-
-          <Link to="/generate">
-            <Button type="button" size="md" className="h-6 px-2.5 text-[13px] font-semibold gap-1 rounded shadow-none bg-[#004C8F] hover:bg-[#003B70] text-white">
-              <Upload className="w-3 h-3 stroke-[2.5]" />
-              New Bill
+            <Button asChild size="md" className="shadow-glow">
+              <Link to="/generate">
+                <FilePlus2 className="h-3.5 w-3.5" />
+                <span>New Invoice</span>
+              </Link>
             </Button>
-          </Link>
-        </div>
-      </div>
+          </>
+        }
+      />
 
-      {/* Vendor Setup Notice Banner */}
-      {!vendor && (
-        <div className="flex items-center justify-between p-2 bg-[#004C8F]/10 border border-[#004C8F]/30 rounded-md shadow-2xs">
-          <div className="flex items-center gap-1.5 min-w-0 pr-2">
-            <AlertCircle className="w-3.5 h-3.5 text-[#004C8F] shrink-0" />
-            <p className="text-[13px] text-[#004C8F] font-semibold truncate">
-              Vendor profile setup required
-            </p>
+      {/* Live Executive Incentive Card — TOP priority */}
+      <IncentiveBanner invoices={filtered} periodLabel={periodLabel} />
+
+      {/* Vendor Setup Alert */}
+      {vendors.length === 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-warning/40 bg-warning/10 backdrop-blur-sm px-3.5 py-2.5 shadow-soft">
+          <div className="flex items-start gap-2.5">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-warning/20 text-amber-600 dark:text-amber-300">
+              <Store className="h-4 w-4" />
+            </span>
+            <div>
+              <p className="text-xs font-bold text-foreground">Vendor profile setup required</p>
+              <p className="text-[11px] text-muted-foreground">
+                Add at least one dealer GSTIN and stamp before generating tax invoices.
+              </p>
+            </div>
           </div>
-          <Link to="/settings" className="shrink-0">
-            <Button type="button" size="sm" className="h-5 px-2 text-[12px] font-bold rounded bg-[#004C8F] text-white">
-              Setup Now
-            </Button>
-          </Link>
+          <Button asChild size="sm" variant="default">
+            <Link to="/settings">Set Up Vendor</Link>
+          </Button>
         </div>
       )}
 
-      {/* Live Earned Incentive Banner (Synced with Admin Slabs) */}
-      <IncentiveBanner invoices={monthInvoices} periodLabel={currentMonth} />
+      {/* KPI Bento Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        <StatCard
+          label="Total Sales"
+          value={formatINR(Math.round(metrics.sales))}
+          sub={`Avg ticket ${formatINR(Math.round(metrics.avgTicket))}`}
+          icon={IndianRupee}
+          tone="primary"
+        />
+        <StatCard
+          label="Invoices"
+          value={metrics.count.toLocaleString("en-IN")}
+          sub={`${periodLabel} billing count`}
+          icon={Receipt}
+          tone="info"
+        />
+        <StatCard
+          label="Add-on Revenue"
+          value={formatINR(Math.round(metrics.addonsRev))}
+          sub={`${metrics.addonsCount} add-ons attached`}
+          icon={PackagePlus}
+          tone="success"
+        />
+        <StatCard
+          label="Overall RPC"
+          value={formatINR(metrics.overallRpc, { decimals: 2 })}
+          sub={`CS penetration ${metrics.csPct.toFixed(1)}%`}
+          icon={TrendingUp}
+          tone="warning"
+        />
+      </div>
 
-              {/* Main Grid: metric pills left, recent ledger right */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-
-        {/* Left Column: Metric pills */}
-        <div className="grid grid-cols-2 md:grid-cols-1 gap-2 content-start">
-
-          {/* Invoices */}
-          <div className="w-full min-h-[4.5rem] rounded-3xl md:rounded-full bg-gradient-to-r from-card via-card to-[#004C8F]/15 border-2 border-[#004C8F]/50 shadow-lg flex flex-col md:flex-row md:items-center md:justify-between justify-center gap-1 px-3 md:px-4 py-2 select-none">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-6 h-6 md:w-7 md:h-7 rounded-full bg-[#004C8F] text-white flex items-center justify-center shadow-inner shrink-0">
-                <FileText className="w-3.5 h-3.5 stroke-[2.5]" />
-              </div>
-              <span className="text-[11px] uppercase tracking-wider font-extrabold text-muted-foreground whitespace-nowrap">Invoices</span>
+      {/* Main Content Split */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+        {/* Recent Invoices Ledger */}
+        <SectionCard
+          title="Recent Invoices"
+          className="lg:col-span-2"
+          contentClassName="p-0"
+          actions={
+            <Link
+              to="/invoices"
+              className="inline-flex items-center gap-1 rounded-lg bg-primary/10 px-2.5 py-1 text-xs font-bold text-primary hover:bg-primary/15 transition-colors"
+            >
+              View All <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          }
+        >
+          {recentInvoices.length === 0 ? (
+            <div className="p-6">
+              <EmptyState
+                icon={Receipt}
+                title={`No invoices in ${periodLabel}`}
+                description="Parse a Delivery Order PDF to create your first exact GST invoice."
+                action={
+                  <Button asChild size="sm">
+                    <Link to="/generate">
+                      <FilePlus2 className="h-3.5 w-3.5" /> Create Invoice
+                    </Link>
+                  </Button>
+                }
+              />
             </div>
-            <p className="text-sm font-black tracking-tight text-foreground font-mono leading-none whitespace-nowrap pl-8 md:pl-1">
-              {monthInvoicesCount}
-            </p>
-          </div>
-
-          {/* Cross-sale revenue */}
-          <div className="w-full min-h-[4.5rem] rounded-3xl md:rounded-full bg-gradient-to-r from-card via-card to-blue-500/15 border-2 border-blue-500/50 shadow-lg flex flex-col md:flex-row md:items-center md:justify-between justify-center gap-1 px-3 md:px-4 py-2 select-none">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-6 h-6 md:w-7 md:h-7 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-inner shrink-0">
-                <IndianRupee className="w-3.5 h-3.5 stroke-[2.5]" />
-              </div>
-              <span className="text-[11px] uppercase tracking-wider font-extrabold text-muted-foreground whitespace-nowrap">Cross-sale</span>
-            </div>
-            <p className="text-sm font-black tracking-tight text-foreground font-mono leading-none whitespace-nowrap pl-8 md:pl-1">
-              {formatCurrency(totalAddonsRevenue)}
-            </p>
-          </div>
-
-          {/* RPC */}
-          <div className="w-full min-h-[4.5rem] rounded-3xl md:rounded-full bg-gradient-to-r from-card via-card to-amber-500/15 border-2 border-amber-500/50 shadow-lg flex flex-col md:flex-row md:items-center md:justify-between justify-center gap-1 px-3 md:px-4 py-2 select-none">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-6 h-6 md:w-7 md:h-7 rounded-full bg-amber-500 text-white flex items-center justify-center shadow-inner shrink-0">
-                <TrendingUp className="w-3.5 h-3.5 stroke-[2.5]" />
-              </div>
-              <span className="text-[11px] uppercase tracking-wider font-extrabold text-muted-foreground whitespace-nowrap">RPC</span>
-            </div>
-            <p className="text-sm font-black tracking-tight text-foreground font-mono leading-none whitespace-nowrap pl-8 md:pl-1">
-              {rpc.toFixed(2)}
-            </p>
-          </div>
-
-          {/* Attach rate */}
-          <div className="w-full min-h-[4.5rem] rounded-3xl md:rounded-full bg-gradient-to-r from-card via-card to-purple-500/15 border-2 border-purple-500/50 shadow-lg flex flex-col md:flex-row md:items-center md:justify-between justify-center gap-1 px-3 md:px-4 py-2 select-none">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-6 h-6 md:w-7 md:h-7 rounded-full bg-purple-600 text-white flex items-center justify-center shadow-inner shrink-0">
-                <ShieldCheck className="w-3.5 h-3.5 stroke-[2.5]" />
-              </div>
-              <span className="text-[11px] uppercase tracking-wider font-extrabold text-muted-foreground whitespace-nowrap">Attach</span>
-            </div>
-            <p className="text-sm font-black tracking-tight text-foreground font-mono leading-none whitespace-nowrap pl-8 md:pl-1">
-              {crossSalePercentage.toFixed(1)}%
-            </p>
-          </div>
-
-        </div>
-        {/* Right Column: Recent Invoices Ledger */}
-        <div className="space-y-2">
-          {invoices.length > 0 ? (
-            <Card className="rounded-md border-border/80 shadow-2xs bg-card overflow-hidden">
-              <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-border/60 bg-muted/40">
-                <span className="text-[13px] font-bold tracking-tight text-foreground">
-                  Recent Invoices Ledger
-                </span>
-                <Link
-                  to="/invoices"
-                  className="text-[12px] font-bold text-[#004C8F] hover:underline flex items-center gap-0.5"
-                >
-                  View All <ArrowUpRight className="w-3 h-3" />
-                </Link>
-              </div>
-
-              <CardContent className="p-0">
-                <div className="divide-y divide-border/60">
-                  {invoices.slice(0, 6).map((inv) => {
-                    const rawDate = inv.invoice_date || inv.created_at;
-                    const d = rawDate ? new Date(rawDate) : null;
-                    const dateStr = d && isValid(d) ? format(d, "dd/MM/yy") : "";
-
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-border/65 bg-muted/40 text-[10.5px] font-bold uppercase tracking-[0.12em] text-muted-foreground">
+                    <th className="py-3 px-4">Invoice</th>
+                    <th className="py-3 px-4">Customer</th>
+                    <th className="py-3 px-4 hidden sm:table-cell">Date</th>
+                    <th className="py-3 px-4 hidden md:table-cell">Vendor</th>
+                    <th className="py-3 px-4 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/55 text-sm">
+                  {recentInvoices.map((inv) => {
+                    const vendor = resolveInvoiceVendor(inv, vendorLookup);
+                    const addonsCount = parseAddons(inv?.addons, {
+                      fallbackProductPrice: toNumber(inv?.product_price, 0),
+                    }).length;
+                    const initial = (inv.customer_name || "?").trim().charAt(0).toUpperCase();
                     return (
-                      <Link
-                        key={inv.id}
-                        to={`/invoice/${inv.id}`}
-                        className="flex items-center justify-between px-2.5 py-1 hover:bg-accent/40 transition-colors group"
-                      >
-                        <div className="min-w-0 pr-2 leading-tight">
-                          <p className="font-bold text-[13px] text-foreground group-hover:text-[#004C8F] transition-colors truncate font-mono">
-                            {inv.invoice_number || "Draft Invoice"}
-                          </p>
-                          <p className="text-[12px] text-muted-foreground truncate mt-0.5 font-medium">
-                            {inv.customer_name || "Walk-in Customer"}
-                          </p>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0 text-right leading-tight">
-                          <div>
-                            <p className="font-bold text-[13px] text-foreground tracking-tight font-mono">
-                              {formatCurrency(inv.grand_total)}
-                            </p>
-                            <p className="text-[12px] text-muted-foreground font-mono mt-0.5">
-                              {dateStr}
-                            </p>
+                      <tr key={inv.id} className="group hover:bg-primary/[0.035] transition-colors">
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <Link
+                            to={`/invoice/${inv.id}`}
+                            className="font-mono text-xs font-bold text-primary hover:underline"
+                          >
+                            {inv.invoice_number}
+                          </Link>
+                          {addonsCount > 0 && (
+                            <Badge variant="success" className="ml-2 text-[10px]">
+                              +{addonsCount}
+                            </Badge>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 min-w-[160px]">
+                          <div className="flex items-center gap-2.5">
+                            <span className="hidden sm:flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-muted border border-border/70 text-[11px] font-extrabold text-muted-foreground group-hover:bg-primary/10 group-hover:text-primary group-hover:border-primary/20 transition-colors">
+                              {initial}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="font-semibold text-foreground truncate max-w-[170px]">
+                                {inv.customer_name}
+                              </div>
+                              <div className="text-[11px] text-muted-foreground truncate max-w-[170px]">
+                                {inv.product_model || inv.product_description || "—"}
+                              </div>
+                            </div>
                           </div>
-                          <ChevronRight className="w-3 h-3 text-muted-foreground/50 group-hover:translate-x-0.5 transition-transform" />
-                        </div>
-                      </Link>
+                        </td>
+                        <td className="py-3 px-4 hidden sm:table-cell text-xs text-muted-foreground whitespace-nowrap num">
+                          {formatDateIN(inv.invoice_date || inv.created_at)}
+                        </td>
+                        <td className="py-3 px-4 hidden md:table-cell text-xs text-muted-foreground truncate max-w-[150px]">
+                          {vendor.name}
+                        </td>
+                        <td className="py-3 px-4 text-right font-extrabold text-foreground whitespace-nowrap num">
+                          {formatINR(toNumber(inv.grand_total, 0), { maxDecimals: 2 })}
+                        </td>
+                      </tr>
                     );
                   })}
-                </div>
-              </CardContent>
-            </Card>
-          ) : (
-            <Card className="rounded-md border-dashed border-border/80 bg-card/40 shadow-none">
-              <CardContent className="p-5 text-center space-y-1.5">
-                <div className="w-7 h-7 rounded-full bg-muted flex items-center justify-center mx-auto text-muted-foreground">
-                  <FileText className="w-3.5 h-3.5" />
-                </div>
-                <p className="text-[13px] font-bold text-foreground">No invoices generated yet</p>
-                <p className="text-[12px] text-muted-foreground max-w-xs mx-auto">
-                  Create your first GST or finance invoice to populate your dashboard ledger.
-                </p>
-                <Link to="/generate">
-                  <Button type="button" size="sm" className="h-6 px-2.5 text-[12px] font-semibold rounded shadow-none mt-1 bg-[#004C8F] text-white">
-                    Create First Invoice
-                  </Button>
-                </Link>
-              </CardContent>
-            </Card>
+                </tbody>
+              </table>
+            </div>
           )}
-        </div>
+        </SectionCard>
 
+        {/* Right Column: Add-ons Breakdown & Quick Tools */}
+        <div className="space-y-3.5">
+          <SectionCard title="Add-on Performance">
+            {metrics.topAddons.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-6 text-center">
+                No add-ons attached during this period.
+              </p>
+            ) : (
+              <div className="space-y-3.5">
+                {metrics.topAddons.map((a) => {
+                  const pct = metrics.addonsRev > 0 ? (a.revenue / metrics.addonsRev) * 100 : 0;
+                  return (
+                    <div key={a.name} className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-foreground truncate">{a.name}</span>
+                        <span className="font-bold text-foreground num shrink-0">
+                          {formatINR(Math.round(a.revenue))}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <div className="h-2 flex-1 rounded-full bg-muted overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-500"
+                            style={{ width: `${Math.max(pct, 3)}%` }}
+                          />
+                        </div>
+                        <span className="text-[10px] font-semibold text-muted-foreground num w-14 text-right">
+                          {a.count} · {pct.toFixed(0)}%
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard title="Quick Actions">
+            <div className="grid grid-cols-1 gap-2.5">
+              {[
+                {
+                  to: "/emi-calculator",
+                  title: "EMI Schedule Generator",
+                  sub: "Auto / Floor / Ceil splits",
+                  icon: Calculator,
+                  tone: "bg-primary/10 text-primary border-primary/20",
+                },
+                {
+                  to: "/reports",
+                  title: "Export Excel Report",
+                  sub: "Vendor, brand & add-on sheets",
+                  icon: FileBarChart2,
+                  tone: "bg-info/10 text-info border-info/20",
+                },
+                {
+                  to: "/settings",
+                  title: `Manage Vendors (${vendors.length})`,
+                  sub: "GSTINs & compressed stamps",
+                  icon: Store,
+                  tone: "bg-success/10 text-success border-success/20",
+                },
+              ].map((action) => {
+                const Icon = action.icon;
+                return (
+                  <Link
+                    key={action.to}
+                    to={action.to}
+                    className="group flex items-center gap-3 rounded-xl border border-border/75 bg-muted/35 px-3 py-2.5 hover:border-primary/40 hover:bg-primary/[0.04] transition-all"
+                  >
+                    <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${action.tone}`}>
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-bold text-foreground truncate">{action.title}</div>
+                      <div className="text-[11px] text-muted-foreground truncate">{action.sub}</div>
+                    </div>
+                    <ArrowRight className="h-3.5 w-3.5 text-muted-foreground group-hover:text-primary group-hover:translate-x-0.5 transition-all shrink-0" />
+                  </Link>
+                );
+              })}
+            </div>
+          </SectionCard>
+        </div>
       </div>
     </div>
   );

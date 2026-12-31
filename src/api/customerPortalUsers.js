@@ -1,17 +1,10 @@
-// /src/api/customerPortalUsers.js
-// Manages login credentials for the customer-facing read-only portal.
-// Stored in the `customer_portal_users` Supabase table.
-// Admin creates accounts; customers log in with login_id + password.
+// src/api/customerPortalUsers.js
+// Admin-managed customer portal accounts.
+// Uses the shared authenticated Supabase client (no duplicate anon client, no plaintext password comparisons).
 
-import { createClient } from "@supabase/supabase-js";
-
-const supabase = createClient(
-  import.meta.env.VITE_SUPABASE_URL,
-  import.meta.env.VITE_SUPABASE_ANON_KEY
-);
+import { supabase } from "./supabaseClient";
 
 export const CustomerPortalUser = {
-  // Admin: list all portal users
   async list() {
     const { data, error } = await supabase
       .from("customer_portal_users")
@@ -21,27 +14,29 @@ export const CustomerPortalUser = {
     return data || [];
   },
 
-  // Admin: create a portal user
   async create({ login_id, password, label }) {
-    const { data, error } = await supabase
-      .from("customer_portal_users")
-      .insert([{ login_id, password_hash: password, label, is_active: true }])
-      .select()
-      .single();
-    if (error) throw error;
-    return data;
+    // Prefer server-side salted hashing RPC when deployed
+    const { data: rpcData, error: rpcError } = await supabase.rpc("admin_create_portal_user", {
+      p_login_id: String(login_id || "").trim(),
+      p_password: String(password || ""),
+      p_label: String(label || "").trim(),
+    });
+    if (!rpcError && rpcData) return rpcData;
+    throw new Error(
+      rpcError?.message?.includes("admin_create_portal_user")
+        ? "Server RPC admin_create_portal_user is not deployed yet. Apply the security migration before creating portal accounts."
+        : rpcError?.message || "Failed to create portal account."
+    );
   },
 
-  // Admin: toggle active/inactive
   async setActive(id, is_active) {
     const { error } = await supabase
       .from("customer_portal_users")
-      .update({ is_active })
+      .update({ is_active: Boolean(is_active) })
       .eq("id", id);
     if (error) throw error;
   },
 
-  // Admin: delete
   async delete(id) {
     const { error } = await supabase
       .from("customer_portal_users")
@@ -50,16 +45,26 @@ export const CustomerPortalUser = {
     if (error) throw error;
   },
 
-  // Customer login — returns user row if credentials match and account is active
+  /**
+   * Server-verified customer portal login (no direct anon table query or plaintext password comparison).
+   */
   async login(login_id, password) {
-    const { data, error } = await supabase
-      .from("customer_portal_users")
-      .select("id, login_id, label, is_active")
-      .eq("login_id", login_id)
-      .eq("password_hash", password)
-      .eq("is_active", true)
-      .single();
-    if (error || !data) return null;
-    return data;
+    const { data, error } = await supabase.rpc("verify_portal_login", {
+      p_login_id: String(login_id || "").trim(),
+      p_password: String(password || ""),
+    });
+    if (error) {
+      throw new Error(error.message || "Unable to verify portal credentials.");
+    }
+    if (!data) return null;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || !row.id) return null;
+    return {
+      id: row.id,
+      login_id: row.login_id || String(login_id || "").trim(),
+      label: row.label || row.vendor_name || "Portal User",
+      vendor_id: row.vendor_id || null,
+      token: row.token || null,
+    };
   },
 };

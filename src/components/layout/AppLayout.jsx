@@ -1,322 +1,496 @@
 // src/components/layout/AppLayout.jsx
-import React, { useState, useEffect, useMemo } from "react";
-import { Outlet, Link, useLocation, useNavigate } from "react-router-dom";
+// Executive Fintech Floating Shell: frosted inset sidebar, glass command header,
+// floating mobile bottom dock with elevated + action, and strict 2FA gate.
+import { useState, useEffect, useMemo } from "react";
+import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
-  FileText,
-  Settings,
-  Plus,
   LayoutDashboard,
-  LogOut,
-  BarChart2,
-  UserCircle,
-  Grid,
-  X,
-  ChevronRight,
+  FilePlus2,
+  FileText,
   Users,
-  Search,
-  ShieldAlert,
+  FileBarChart2,
+  BarChart3,
   Calculator,
-  TrendingUp,
   Award,
+  Store,
+  UserCheck,
+  ShieldCheck,
+  HelpCircle,
+  LogOut,
+  Search,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Menu,
+  X,
+  Plus,
+  Sparkles,
 } from "lucide-react";
 import { useAuth } from "@/lib/AuthContext";
-import { supabase } from "@/api/supabaseClient";
-import { cn } from "@/lib/utils";
-import ThemeToggle from "@/components/layout/ThemeToggle";
+import ThemeToggle from "./ThemeToggle";
 import TfaVerifyModal from "@/components/TfaVerifyModal";
+import CommandSearch from "@/components/shared/CommandSearch";
+import { BrandLogo } from "@/components/shared/PagePrimitives";
+import { cn } from "@/lib/utils";
+import { toast } from "sonner";
 
-const baseServiceGroups = [
+const NAV_GROUPS = [
   {
-    category: "Transactions & Records",
+    label: "Workspace",
     items: [
-      { path: "/dashboard", label: "Dashboard", sublabel: "Overview", icon: LayoutDashboard },
-      { path: "/generate", label: "Create Invoice", sublabel: "New Bill & GST", icon: Plus },
-      { path: "/invoices", label: "Invoices", sublabel: "Past Bills", icon: FileText },
-      { path: "/customers", label: "Customers", sublabel: "Directory & Spend", icon: Users },
+      { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
+      { to: "/generate", label: "Create Invoice", icon: FilePlus2 },
+      { to: "/invoices", label: "Invoices", icon: FileText },
+      { to: "/customers", label: "Customers", icon: Users },
     ],
   },
   {
-    category: "Calculators & Portals",
+    label: "Analytics",
     items: [
-      { path: "/emi-calculator", label: "EMI Calculator", sublabel: "Schedule & Principal", icon: Calculator },
-      { path: "/incentive-calculator", label: "Incentive Calculator", sublabel: "Slabs & Payouts", icon: Award },
-      { path: "/statistics", label: "Statistics", sublabel: "Analytics & Trends", icon: TrendingUp },
-      { path: "/portal", label: "Customer Portal", sublabel: "Public Lookup", icon: Search },
-      { path: "/reports", label: "Reports", sublabel: "Tax & GST", icon: BarChart2 },
+      { to: "/reports", label: "Reports", icon: FileBarChart2 },
+      { to: "/statistics", label: "Statistics", icon: BarChart3 },
     ],
   },
   {
-    category: "Vendor & Security",
+    label: "Tools",
     items: [
-      { path: "/settings", label: "Vendor Setup", sublabel: "GSTIN & Bank", icon: Settings },
-      { path: "/profile", label: "Profile", sublabel: "Security & PIN", icon: UserCircle },
-      { path: "/admin", label: "Admin Panel", sublabel: "System & Users", icon: ShieldAlert, adminOnly: true },
+      { to: "/emi-calculator", label: "EMI Calculator", icon: Calculator },
+      { to: "/incentive-calculator", label: "Incentives", icon: Award },
+    ],
+  },
+  {
+    label: "System",
+    items: [
+      { to: "/settings", label: "Vendor Setup", icon: Store },
+      { to: "/profile", label: "Profile & Security", icon: UserCheck },
+      { to: "/help", label: "Help & FAQ", icon: HelpCircle },
     ],
   },
 ];
 
-export default function AppLayout() {
+const ROUTE_TITLES = {
+  "/dashboard": { title: "Dashboard", section: "Workspace" },
+  "/generate": { title: "Create Invoice", section: "Workspace" },
+  "/invoices": { title: "Invoices", section: "Workspace" },
+  "/customers": { title: "Customers", section: "Workspace" },
+  "/reports": { title: "Reports", section: "Analytics" },
+  "/statistics": { title: "Statistics", section: "Analytics" },
+  "/emi-calculator": { title: "EMI Calculator", section: "Tools" },
+  "/incentive-calculator": { title: "Incentive Simulator", section: "Tools" },
+  "/settings": { title: "Vendor Setup", section: "System" },
+  "/profile": { title: "Profile & Security", section: "System" },
+  "/help": { title: "Help & FAQ", section: "System" },
+  "/admin": { title: "Admin Panel", section: "Administration" },
+};
+
+const SIDEBAR_PREF_KEY = "cminvoice_sidebar_collapsed";
+
+export default function AppLayout({ children }) {
+  const { user, isAdmin, signOut, tfaRequired } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
-  const { signOut, user } = useAuth();
+
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_PREF_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [isScrolled, setIsScrolled] = useState(false);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
-    const handleScroll = () => setIsScrolled(window.scrollY > 8);
-    window.addEventListener("scroll", handleScroll);
-    return () => window.removeEventListener("scroll", handleScroll);
+    try {
+      localStorage.setItem(SIDEBAR_PREF_KEY, collapsed ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, [collapsed]);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 8);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
   useEffect(() => {
-    document.body.style.overflow = drawerOpen ? "hidden" : "unset";
+    setDrawerOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (e) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
     return () => {
-      document.body.style.overflow = "unset";
+      document.body.style.overflow = prev;
+      window.removeEventListener("keydown", onKey);
     };
   }, [drawerOpen]);
 
-  // Check if current user is an admin
-  useEffect(() => {
-    async function checkAdminStatus() {
-      if (!user?.id) {
-        setIsAdmin(false);
-        return;
-      }
-      try {
-        const { data } = await supabase
-          .from("profiles")
-          .select("is_admin")
-          .eq("id", user.id)
-          .maybeSingle();
-
-        if (data && data.is_admin) {
-          setIsAdmin(true);
-        } else {
-          setIsAdmin(!!user?.user_metadata?.is_admin);
-        }
-      } catch (err) {
-        console.error("Failed to check admin status:", err);
-        setIsAdmin(!!user?.user_metadata?.is_admin);
-      }
-    }
-    checkAdminStatus();
-  }, [user]);
-
-  const serviceGroups = useMemo(() => {
-    return baseServiceGroups.map((group) => ({
-      ...group,
-      items: group.items.filter((item) => !item.adminOnly || isAdmin),
-    }));
+  const groups = useMemo(() => {
+    if (!isAdmin) return NAV_GROUPS;
+    return [
+      ...NAV_GROUPS.slice(0, 3),
+      {
+        label: "System",
+        items: [
+          ...NAV_GROUPS[3].items,
+          { to: "/admin", label: "Admin Panel", icon: ShieldCheck },
+        ],
+      },
+    ];
   }, [isAdmin]);
 
+  const currentMeta = useMemo(() => {
+    if (location.pathname.startsWith("/customer/")) {
+      return { title: "Customer Profile", section: "Workspace" };
+    }
+    if (location.pathname.startsWith("/invoice/")) {
+      return { title: "Invoice View", section: "Workspace" };
+    }
+    return ROUTE_TITLES[location.pathname] || { title: "CM Invoice", section: "Suite" };
+  }, [location.pathname]);
+
+  const userEmail = user?.email || "";
+  const userName = user?.user_metadata?.full_name || userEmail.split("@")[0] || "Merchant";
+  const userInitial = (userName[0] || "M").toUpperCase();
+
   const handleLogout = async () => {
-    await signOut();
-    navigate("/", { replace: true });
+    setDrawerOpen(false);
+    try {
+      await signOut();
+      navigate("/login", { replace: true });
+    } catch (err) {
+      toast.error(err?.message || "Failed to sign out");
+    }
   };
 
-  const isCurrentActive = (path) => {
-    return location.pathname.startsWith(path);
-  };
+  if (tfaRequired) {
+    return <TfaVerifyModal />;
+  }
 
-  const bottomTabs = [
-    { path: "/dashboard", label: "Home", icon: LayoutDashboard },
-    { path: "/invoices", label: "Invoices", icon: FileText },
-    { path: "/generate", label: "Create", icon: Plus, isFab: true },
-    { path: "/customers", label: "Clients", icon: Users },
-    { id: "services", label: "Services", icon: Grid, isAction: true },
-  ];
-
-  const userInitial = user?.email ? user.email.charAt(0).toUpperCase() : "S";
+  const isActive = (to) =>
+    location.pathname === to || (to === "/customers" && location.pathname.startsWith("/customer/"));
 
   return (
-    <div className="min-h-screen bg-background text-foreground flex flex-col md:flex-row antialiased font-sans selection:bg-[#004C8F]/20">
-      <TfaVerifyModal />
-
-      {/* Desktop Web Sidebar */}
-      <aside className="hidden md:flex w-52 flex-col bg-card/95 backdrop-blur-md border-r border-border fixed inset-y-0 z-30 transition-all">
-        {/* Brand Header */}
-        <div className="px-2.5 py-2 border-b border-border/75 bg-card">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <div className="w-6 h-6 rounded bg-[#004C8F] text-white flex items-center justify-center font-bold text-[13px] shadow-2xs shrink-0">
-                C
+    <div className="min-h-dvh flex bg-transparent text-foreground">
+      {/* Desktop Floating Frosted Sidebar */}
+      <aside
+        className={cn(
+          "hidden md:flex fixed top-2 bottom-2 left-2 z-30 flex-col rounded-xl surface-glass transition-[width] duration-200",
+          collapsed ? "w-[60px]" : "w-[216px]"
+        )}
+        aria-label="Primary navigation"
+      >
+        <div
+          className={cn(
+            "flex h-12 items-center border-b border-border/65 px-2.5 shrink-0",
+            collapsed ? "justify-center" : "justify-between"
+          )}
+        >
+          <Link
+            to="/dashboard"
+            className="min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg"
+          >
+            {collapsed ? (
+              <div className="brand-mark h-8 w-8 rounded-lg flex items-center justify-center font-black text-xs tracking-tight">
+                CM
               </div>
-              <div className="min-w-0 leading-tight">
-                <div className="flex-wrap items-center gap-1">
-                  <h1 className="text-[14px] flex-wrap font-bold tracking-tight text-foreground truncate">
-                    CM Invoice
-                  </h1>
-                  <span className="text-[12px] font-extrabold uppercase px-1 py-0.2 rounded bg-[#004C8F]/15 text-[#004C8F]">
-                    Only for Internal Use
-                  </span>
-                </div>
-              </div>
-            </div>
-            <ThemeToggle />
-          </div>
+            ) : (
+              <BrandLogo showSub size="sm" />
+            )}
+          </Link>
         </div>
 
-        {/* Navigation Categories */}
-        <nav className="flex-1 p-1.5 space-y-2 overflow-y-auto">
-          {serviceGroups.map((group) => (
-            <div key={group.category} className="space-y-0.5">
-              <span className="px-1.5 text-[12px] font-bold uppercase tracking-wider text-muted-foreground/60">
-                {group.category}
-              </span>
-              <div className="mt-0.5 space-y-0.5">
-                {group.items.map((item) => {
-                  const active = isCurrentActive(item.path);
-                  const Icon = item.icon;
-                  return (
-                    <Link
-                      key={item.path}
-                      to={item.path}
+        {/* Navigation Links */}
+        <nav className="flex-1 overflow-y-auto px-2 py-2.5 space-y-3 no-scrollbar">
+          {groups.map((group) => (
+            <div key={group.label} className="space-y-0.5">
+              {!collapsed && (
+                <p className="eyebrow px-2.5 pb-0.5 text-muted-foreground/80">
+                  {group.label}
+                </p>
+              )}
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const active = isActive(item.to);
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    title={collapsed ? item.label : undefined}
+                    className={cn(
+                      "group relative flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all duration-150",
+                      collapsed && "justify-center px-0",
+                      active
+                        ? "bg-primary text-primary-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_14px_-5px_hsl(var(--primary)/0.6)]"
+                        : "text-muted-foreground hover:bg-muted/75 hover:text-foreground"
+                    )}
+                  >
+                    <Icon
                       className={cn(
-                        "flex items-center gap-2 px-2 py-1 rounded text-[12px] font-medium transition-colors",
-                        active
-                          ? "bg-[#004C8F] text-white font-semibold shadow-2xs"
-                          : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        "h-3.5 w-3.5 shrink-0 transition-transform duration-150",
+                        !active && "group-hover:scale-105"
                       )}
-                    >
-                      <Icon className={cn("w-3.5 h-3.5 shrink-0", active && "stroke-[2.5]")} />
-                      <span className="truncate">{item.label}</span>
-                    </Link>
-                  );
-                })}
-              </div>
+                    />
+                    {!collapsed && <span className="truncate">{item.label}</span>}
+                  </Link>
+                );
+              })}
             </div>
           ))}
         </nav>
 
-        {/* Account Footer */}
-        <div className="p-1.5 border-t border-border/75 bg-card">
-          <div className="flex items-center justify-between p-1 rounded bg-secondary/50 border border-border/50">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <div className="w-5 h-5 rounded-full bg-[#004C8F]/15 text-[#004C8F] flex items-center justify-center font-bold text-[15px] shrink-0">
-                {userInitial}
-              </div>
-              <p className="text-[12px] font-semibold truncate text-foreground">
-                {user?.email?.split("@")[0] || "Merchant"}
-              </p>
+        {/* Sidebar Footer Dock */}
+        <div className="border-t border-border/65 p-2 space-y-1.5 shrink-0">
+          {!collapsed && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-primary/20 bg-primary/10 px-2.5 py-1.5 text-[10px] font-semibold text-primary">
+              <Sparkles className="h-3 w-3 shrink-0" />
+              <span className="truncate">Low-Egress Cache Active</span>
             </div>
-            <button
-              onClick={handleLogout}
-              className="p-1 rounded text-muted-foreground hover:text-destructive transition-colors shrink-0 cursor-pointer"
-              title="Sign Out"
+          )}
+
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold text-muted-foreground hover:bg-muted/75 hover:text-foreground transition-colors",
+              collapsed && "justify-center px-0"
+            )}
+          >
+            {collapsed ? <PanelLeftOpen className="h-3.5 w-3.5" /> : <PanelLeftClose className="h-3.5 w-3.5" />}
+            {!collapsed && <span>Collapse</span>}
+          </button>
+
+          <div
+            className={cn(
+              "flex items-center gap-2 rounded-lg border border-border/75 bg-muted/45 p-1.5",
+              collapsed && "justify-center p-1"
+            )}
+          >
+            <Link
+              to="/profile"
+              className="brand-mark flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[11px] font-extrabold"
             >
-              <LogOut className="w-3 h-3" />
-            </button>
+              {userInitial}
+            </Link>
+            {!collapsed && (
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-bold text-foreground truncate leading-tight">{userName}</div>
+                <div className="text-[9.5px] text-muted-foreground truncate">{userEmail || "Internal account"}</div>
+              </div>
+            )}
+            {!collapsed && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                aria-label="Sign out"
+                title="Sign out"
+                className="rounded-md p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </aside>
 
-      {/* Android / Mobile Top Bar */}
-      <header
+      {/* Main Content Area */}
+      <div
         className={cn(
-          "md:hidden fixed top-0 left-0 right-0 z-40 transition-colors duration-150 pt-[env(safe-area-inset-top)]",
-          isScrolled
-            ? "bg-card/95 backdrop-blur-md border-b border-border shadow-2xs"
-            : "bg-card/90 backdrop-blur-xs border-b border-border/50"
+          "flex-1 flex flex-col min-w-0 transition-[padding] duration-200",
+          collapsed ? "md:pl-[76px]" : "md:pl-[232px]"
         )}
       >
-        <div className="flex items-center justify-between px-3 py-1.5">
-          <button
-            onClick={() => setDrawerOpen(true)}
-            className="flex items-center gap-2 text-left focus:outline-none cursor-pointer"
-            aria-label="Account details"
+        {/* Floating Top Command Bar */}
+        <header className="sticky top-0 z-20 px-2.5 sm:px-4 pt-2 pt-safe">
+          <div
+            className={cn(
+              "mx-auto flex h-11 max-w-[1400px] items-center justify-between gap-2 rounded-xl surface-glass px-3 sm:px-4 transition-shadow",
+              scrolled && "shadow-card"
+            )}
           >
-            <div className="relative shrink-0">
-              <div className="w-6 h-6 rounded-full bg-[#004C8F] text-white flex items-center justify-center text-[14px] font-bold shadow-2xs">
-                {userInitial}
-              </div>
-              <span className="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-500 ring-1 ring-card" />
-            </div>
-            <div className="leading-none">
-              <div className="flex items-center gap-1">
-                <span className="text-[13px] font-bold tracking-tight text-foreground">
-                  CM Invoice
-                </span>
-                <ChevronRight className="w-2.5 h-2.5 text-muted-foreground" />
-              </div>
-              <span className="text-[12px] font-medium text-emerald-600 dark:text-emerald-400">
-                Internal Use Only
-              </span>
-            </div>
-          </button>
-
-          <div className="flex items-center">
-            <ThemeToggle />
-          </div>
-        </div>
-      </header>
-
-      {/* Android / Mobile Services Bottom Drawer */}
-      {drawerOpen && (
-        <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="fixed inset-0" onClick={() => setDrawerOpen(false)} />
-
-          <div className="relative bg-card rounded-t-xl border-t border-border shadow-xl p-3 max-h-[82vh] overflow-y-auto space-y-2.5 animate-in slide-in-from-bottom duration-200 pb-[env(safe-area-inset-bottom)]">
-            <div className="w-6 h-1 bg-muted-foreground/30 rounded-full mx-auto" />
-
-            <div className="flex items-center justify-between pb-2 border-b border-border/60">
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="w-7 h-7 rounded bg-[#004C8F]/15 text-[#004C8F] flex items-center justify-center font-bold text-xs shrink-0">
-                  {userInitial}
-                </div>
-                <div className="min-w-0 leading-tight">
-                  <h2 className="text-xs font-bold text-foreground truncate">
-                    {user?.email || "CM Invoice"}
-                  </h2>
-                  <p className="text-[12px] text-muted-foreground">Operations</p>
-                </div>
-              </div>
+            <div className="flex items-center gap-2.5 min-w-0">
               <button
-                onClick={() => setDrawerOpen(false)}
-                className="p-1 rounded-full text-muted-foreground hover:bg-accent cursor-pointer"
+                type="button"
+                onClick={() => setDrawerOpen(true)}
+                aria-label="Open menu"
+                className="md:hidden inline-flex h-9 w-9 items-center justify-center rounded-xl border border-border/80 bg-card/75 text-foreground hover:bg-muted shrink-0"
               >
-                <X className="w-3.5 h-3.5" />
+                <Menu className="h-4 w-4" />
               </button>
+              <div className="min-w-0 flex items-center gap-2">
+                <span className="hidden sm:inline eyebrow text-muted-foreground">
+                  {currentMeta.section}
+                </span>
+                <span className="hidden sm:inline text-border">/</span>
+                <span className="text-sm font-extrabold tracking-tight text-foreground truncate">
+                  {currentMeta.title}
+                </span>
+              </div>
             </div>
 
-            <div className="space-y-2">
-              {serviceGroups.map((group) => (
-                <div key={group.category} className="space-y-1">
-                  <h3 className="text-[12px] font-bold uppercase tracking-wider text-muted-foreground/70 px-0.5">
-                    {group.category}
-                  </h3>
-                  <div className="grid grid-cols-2 gap-1.5">
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                className="inline-flex h-9 items-center gap-2 rounded-xl border border-border/80 bg-muted/45 px-2.5 sm:px-3 text-xs font-medium text-muted-foreground hover:bg-card hover:text-foreground hover:border-primary/35 transition-all"
+                aria-label="Quick search"
+              >
+                <Search className="h-3.5 w-3.5 text-primary" />
+                <span className="hidden sm:inline">Quick jump…</span>
+                <kbd className="hidden lg:inline-flex rounded-md border border-border bg-card px-1.5 py-0.5 text-[10px] font-mono font-semibold text-muted-foreground">
+                  Ctrl K
+                </kbd>
+              </button>
+              <ThemeToggle />
+              <Link
+                to="/profile"
+                aria-label="Account profile"
+                className="hidden sm:flex h-9 w-9 items-center justify-center rounded-xl brand-mark text-xs font-extrabold hover:brightness-110 transition-all"
+              >
+                {userInitial}
+              </Link>
+            </div>
+          </div>
+        </header>
+
+        {/* Scrollable Workspace */}
+        <main className="flex-1 w-full mx-auto max-w-[1400px] px-3 py-3 sm:px-4 sm:py-3.5 pb-20 md:pb-6">
+          {children || <Outlet />}
+        </main>
+      </div>
+
+      {/* Floating Frosted Mobile Bottom Navigation Dock */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed inset-x-2.5 bottom-2 z-30 pb-safe"
+      >
+        <div className="grid grid-cols-5 h-14 items-center rounded-xl surface-glass shadow-elevated px-1">
+          {[
+            { to: "/dashboard", label: "Home", icon: LayoutDashboard },
+            { to: "/invoices", label: "Bills", icon: FileText },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = isActive(item.to);
+            return (
+              <Link
+                key={item.to}
+                to={item.to}
+                className={cn(
+                  "flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[10.5px] font-semibold transition-colors",
+                  active ? "text-primary" : "text-muted-foreground"
+                )}
+              >
+                <Icon className="h-5 w-5" />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+
+          <div className="flex items-center justify-center">
+            <Link
+              to="/generate"
+              aria-label="Create new invoice"
+              className="brand-mark flex h-10 w-10 -mt-5 items-center justify-center rounded-xl ring-4 ring-background transition-transform active:scale-95"
+            >
+              <Plus className="h-6 w-6" />
+            </Link>
+          </div>
+
+          <Link
+            to="/reports"
+            className={cn(
+              "flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[10.5px] font-semibold transition-colors",
+              isActive("/reports") ? "text-primary" : "text-muted-foreground"
+            )}
+          >
+            <FileBarChart2 className="h-5 w-5" />
+            <span>Reports</span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            className={cn(
+              "flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[10.5px] font-semibold transition-colors",
+              drawerOpen ? "text-primary" : "text-muted-foreground"
+            )}
+          >
+            <Menu className="h-5 w-5" />
+            <span>More</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Mobile Bottom Sheet Drawer (Tile Grid) */}
+      {drawerOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-50 flex flex-col justify-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label="More navigation"
+        >
+          <div
+            className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm"
+            onClick={() => setDrawerOpen(false)}
+          />
+          <div className="relative z-10 flex max-h-[82dvh] w-full flex-col rounded-t-3xl border-t border-border/80 bg-card/95 backdrop-blur-xl shadow-2xl pb-safe animate-fade-up">
+            {/* Drag Handle + Header */}
+            <div className="flex flex-col items-center pt-2.5 pb-2 px-4 border-b border-border/60 shrink-0">
+              <div className="h-1 w-10 rounded-full bg-muted-foreground/30 mb-2" />
+              <div className="flex w-full items-center justify-between">
+                <BrandLogo showSub size="sm" />
+                <button
+                  type="button"
+                  aria-label="Close menu"
+                  onClick={() => setDrawerOpen(false)}
+                  className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Tile Grid Groups */}
+            <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3.5">
+              {groups.map((group) => (
+                <div key={group.label} className="space-y-1.5">
+                  <p className="eyebrow px-1 text-muted-foreground/80">{group.label}</p>
+                  <div className="grid grid-cols-3 gap-2">
                     {group.items.map((item) => {
                       const Icon = item.icon;
-                      const active = isCurrentActive(item.path);
+                      const active = isActive(item.to);
                       return (
                         <Link
-                          key={item.path}
-                          to={item.path}
-                          onClick={() => setDrawerOpen(false)}
+                          key={item.to}
+                          to={item.to}
                           className={cn(
-                            "flex items-center gap-2 p-1.5 rounded border transition-all active:scale-98",
+                            "flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 text-center transition-all active:scale-95",
                             active
-                              ? "bg-[#004C8F]/10 border-[#004C8F]/40 text-[#004C8F]"
-                              : "bg-secondary/30 border-border/50 text-foreground hover:bg-secondary"
+                              ? "border-primary/40 bg-primary text-primary-foreground shadow-sm"
+                              : "border-border/70 bg-muted/45 text-foreground hover:border-primary/30 hover:bg-primary/5"
                           )}
                         >
-                          <div
+                          <span
                             className={cn(
-                              "w-6 h-6 rounded flex items-center justify-center shrink-0",
-                              active ? "bg-[#004C8F] text-white" : "bg-card text-foreground"
+                              "flex h-8 w-8 items-center justify-center rounded-lg",
+                              active
+                                ? "bg-white/20 text-primary-foreground"
+                                : "bg-card text-primary border border-border/60 shadow-soft"
                             )}
                           >
-                            <Icon className="w-3 h-3" />
-                          </div>
-                          <div className="min-w-0 leading-none">
-                            <span className="text-[14px] font-semibold truncate block">
-                              {item.label}
-                            </span>
-                            <span className="text-[13px] text-muted-foreground truncate block mt-0.5">
-                              {item.sublabel}
-                            </span>
-                          </div>
+                            <Icon className="h-4 w-4" />
+                          </span>
+                          <span className="text-[10.5px] font-bold leading-tight line-clamp-1">
+                            {item.label}
+                          </span>
                         </Link>
                       );
                     })}
@@ -325,12 +499,23 @@ export default function AppLayout() {
               ))}
             </div>
 
-            <div className="pt-1 border-t border-border/60">
+            {/* Compact Account + Sign Out Bar */}
+            <div className="border-t border-border/65 px-3.5 py-2.5 flex items-center justify-between gap-2.5 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="brand-mark flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-extrabold">
+                  {userInitial}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-foreground truncate">{userName}</div>
+                  <div className="text-[10px] text-muted-foreground truncate">{userEmail || "Internal account"}</div>
+                </div>
+              </div>
               <button
+                type="button"
                 onClick={handleLogout}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded text-[15px] font-semibold text-destructive bg-destructive/10 active:scale-98 transition-transform cursor-pointer"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-destructive/25 bg-destructive/10 px-2.5 py-1.5 text-[11px] font-bold text-destructive hover:bg-destructive/15 transition-colors"
               >
-                <LogOut className="w-3 h-3" />
+                <LogOut className="h-3.5 w-3.5" />
                 Sign Out
               </button>
             </div>
@@ -338,72 +523,7 @@ export default function AppLayout() {
         </div>
       )}
 
-      {/* Main Viewport */}
-      <main className="flex-1 md:ml-52 pt-[calc(2.5rem+env(safe-area-inset-top))] pb-[calc(3rem+env(safe-area-inset-bottom))] md:pt-2 md:pb-2 min-h-screen transition-all">
-        <div className="p-2 sm:p-3 max-w-5xl mx-auto">
-          <Outlet />
-        </div>
-      </main>
-
-      {/* Android / Mobile Bottom Navigation */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-card/95 backdrop-blur-md border-t border-border/75 pb-[env(safe-area-inset-bottom)]">
-        <div className="flex items-center justify-around h-11 px-1">
-          {bottomTabs.map((tab) => {
-            const Icon = tab.icon;
-
-            if (tab.isFab) {
-              return (
-                <Link
-                  key={tab.path}
-                  to={tab.path}
-                  className="flex flex-col items-center -mt-3.5 group focus:outline-none"
-                  aria-label="Create Invoice"
-                >
-                  <div className="w-12 h-12 rounded-full bg-[#004C8F] text-white shadow-xs flex items-center justify-center border-2 border-card active:scale-90 transition-transform">
-                    <Icon className="w-6 h-6 stroke-[2.5]" />
-                  </div>
-                  <span className="text-[12px] font-bold text-[#004C8F] -mt-0.5">
-                    {tab.label}
-                  </span>
-                </Link>
-              );
-            }
-
-            if (tab.isAction) {
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => setDrawerOpen(true)}
-                  className="flex flex-col items-center justify-center flex-1 py-0.5 text-muted-foreground hover:text-foreground active:scale-95 transition-transform cursor-pointer"
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span className="text-[12px] font-medium leading-none mt-0.5">
-                    {tab.label}
-                  </span>
-                </button>
-              );
-            }
-
-            const active = isCurrentActive(tab.path);
-
-            return (
-              <Link
-                key={tab.path}
-                to={tab.path}
-                className={cn(
-                  "flex flex-col items-center justify-center flex-1 py-0.5 transition-all active:scale-95",
-                  active ? "text-[#004C8F] font-bold" : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <Icon className={cn("w-3.5 h-3.5", active && "stroke-[2.2px]")} />
-                <span className="text-[12px] font-medium leading-none mt-0.5">
-                  {tab.label}
-                </span>
-              </Link>
-            );
-          })}
-        </div>
-      </nav>
+      <CommandSearch open={searchOpen} onOpenChange={setSearchOpen} isAdmin={isAdmin} />
     </div>
   );
 }

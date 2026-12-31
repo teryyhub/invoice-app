@@ -91,6 +91,10 @@ lint/tmp/
 
 keystore.properties
 *.jks
+*.keystore
+*.p12
+*.pfx
+*.bak
 
 # Cordova plugins for Capacitor
 capacitor-cordova-android-plugins

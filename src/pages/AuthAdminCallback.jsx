@@ -1,110 +1,105 @@
 // src/pages/AuthAdminCallback.jsx
-import { useEffect, useState, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+// Fixed impersonation callback: clears prior user's cache/Dexie DB, strips tokens from URL,
+// never treats an existing stale session as success, and handles React StrictMode safely.
+import { useEffect, useState } from "react";
+import { useNavigate, Link } from "react-router-dom";
+import { Loader2, AlertCircle } from "lucide-react";
 import { supabase } from "@/api/supabaseClient";
-import { Loader2, ShieldCheck } from "lucide-react";
+import { useAuth } from "@/lib/AuthContext";
+import { Button } from "@/components/ui/button";
+
+let activePromise = null;
 
 export default function AuthAdminCallback() {
   const navigate = useNavigate();
-  const [status, setStatus] = useState("verifying");
-  const [userEmail, setUserEmail] = useState(null);
-  const [errorMsg, setErrorMsg] = useState("");
-  const startedRef = useRef(false);
+  const { user, clearLocalSessionState, checkTfaRequirement } = useAuth();
+  const [error, setError] = useState("");
 
   useEffect(() => {
-    if (startedRef.current) return; // StrictMode / double-run guard
-    startedRef.current = true;
+    let mounted = true;
+    const search = new URLSearchParams(window.location.search);
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
 
-    let isMounted = true;
+    const runExchange = async () => {
+      const authErr =
+        search.get("error_description") ||
+        hash.get("error_description") ||
+        search.get("error") ||
+        hash.get("error");
+      if (authErr) throw new Error(authErr);
 
-    const succeed = (session) => {
-      if (!isMounted) return;
-      setUserEmail(session.user.email);
-      setStatus("success");
-      setTimeout(() => {
-        if (isMounted) navigate("/dashboard", { replace: true });
-      }, 800);
-    };
+      const code = search.get("code");
+      const tokenHash = search.get("token_hash");
+      const otpType = search.get("type");
+      const accessToken = hash.get("access_token");
+      const refreshToken = hash.get("refresh_token");
 
-    const fail = (msg) => {
-      if (!isMounted) return;
-      setErrorMsg(msg || "");
-      setStatus("error");
-    };
-
-    (async () => {
-      try {
-        const url = new URL(window.location.href);
-        const hash = new URLSearchParams(url.hash.replace(/^#/, ""));
-
-        const linkError =
-          url.searchParams.get("error_description") ||
-          hash.get("error_description");
-        if (linkError) return fail(linkError);
-
-        const code = url.searchParams.get("code");
-        const tokenHash = url.searchParams.get("token_hash");
-        const type = url.searchParams.get("type");
-        const access_token = hash.get("access_token");
-        const refresh_token = hash.get("refresh_token");
-
-        let error = null;
-
-        if (access_token && refresh_token) {
-          ({ error } = await supabase.auth.setSession({ access_token, refresh_token }));
-        } else if (tokenHash && type) {
-          ({ error } = await supabase.auth.verifyOtp({ token_hash: tokenHash, type }));
-        } else if (code) {
-          ({ error } = await supabase.auth.exchangeCodeForSession(code));
-        }
-
-        // A session may already exist (e.g. exchanged elsewhere)
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session) return succeed(session);
-
-        fail(error?.message || "No valid session found in this link.");
-      } catch (err) {
-        fail(err?.message || String(err));
+      if (!code && !tokenHash && !(accessToken && refreshToken)) {
+        throw new Error("Callback link is missing required authentication tokens.");
       }
-    })();
+
+      // Wipe previous user's cache/sync state BEFORE establishing the target session
+      clearLocalSessionState?.(user?.id);
+
+      let result;
+      if (code) {
+        result = await supabase.auth.exchangeCodeForSession(code);
+      } else if (tokenHash && ["magiclink", "recovery", "email"].includes(otpType || "")) {
+        result = await supabase.auth.verifyOtp({ token_hash: tokenHash, type: otpType });
+      } else if (accessToken && refreshToken) {
+        result = await supabase.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
+      } else {
+        throw new Error("Unsupported callback link format.");
+      }
+
+      if (result?.error || !result?.data?.session?.user) {
+        throw new Error(result?.error?.message || "Failed to establish session.");
+      }
+
+      // Remove sensitive tokens from browser URL bar & history
+      window.history.replaceState({}, document.title, window.location.pathname);
+      await checkTfaRequirement?.(result.data.session.user.id);
+      return true;
+    };
+
+    if (!activePromise) activePromise = runExchange();
+
+    activePromise
+      .then(() => {
+        if (mounted) navigate("/dashboard", { replace: true });
+      })
+      .catch((err) => {
+        window.history.replaceState({}, document.title, window.location.pathname);
+        if (mounted) setError(err?.message || "Verification failed.");
+      })
+      .finally(() => {
+        activePromise = null;
+      });
 
     return () => {
-      isMounted = false;
+      mounted = false;
     };
-  }, [navigate]);
-
-  if (status === "error") {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-background px-4">
-        <div className="text-center space-y-3 max-w-sm">
-          <p className="text-sm text-destructive font-medium">Session could not be established.</p>
-          <p className="text-xs text-muted-foreground">
-            The link may have expired or already been used. Ask the admin to generate a new one.
-          </p>
-          {errorMsg && (
-            <p className="text-[11px] text-muted-foreground font-mono break-words">{errorMsg}</p>
-          )}
-          <button
-            onClick={() => navigate("/login", { replace: true })}
-            className="rounded-lg bg-primary text-primary-foreground px-4 py-2 text-sm font-medium"
-          >
-            Go to Login
-          </button>
-        </div>
-      </div>
-    );
-  }
+  }, []);
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background">
-      <div className="flex flex-col items-center gap-4">
-        <div className="w-12 h-12 rounded-xl bg-primary/10 flex items-center justify-center">
-          <ShieldCheck className="w-6 h-6 text-primary" />
-        </div>
-        <Loader2 className="w-6 h-6 animate-spin text-primary" />
-        <p className="text-sm text-muted-foreground">
-          {userEmail ? `Signing in as ${userEmail}…` : "Verifying session…"}
-        </p>
+    <div className="min-h-dvh flex items-center justify-center bg-background p-4">
+      <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-6 text-center shadow-card space-y-4">
+        {error ? (
+          <>
+            <AlertCircle className="h-10 w-10 text-destructive mx-auto" />
+            <h1 className="text-lg font-bold">Sign-In Link Failed</h1>
+            <p className="text-xs text-muted-foreground">{error}</p>
+            <Button asChild className="w-full">
+              <Link to="/login">Return to Login</Link>
+            </Button>
+          </>
+        ) : (
+          <>
+            <Loader2 className="h-8 w-8 animate-spin text-primary mx-auto" />
+            <h1 className="text-base font-bold">Establishing Session…</h1>
+            <p className="text-xs text-muted-foreground">Clearing previous cache and verifying link.</p>
+          </>
+        )}
       </div>
     </div>
   );

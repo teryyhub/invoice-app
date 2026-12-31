@@ -9,6 +9,20 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "vendor-react": ["react", "react-dom", "react-router-dom"],
+          "vendor-supabase": ["@supabase/supabase-js"],
+          "vendor-data": ["@tanstack/react-query", "dexie"],
+          "vendor-dates": ["date-fns"],
+          "vendor-xlsx": ["xlsx"],
+          "vendor-pdf": ["jspdf", "html2canvas"],
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       "/api": {

@@ -1,136 +1,134 @@
-import { useState } from "react";
+// src/components/TfaVerifyModal.jsx
+// Blocking 2FA PIN gate with dark-mode support, live lockout countdown, and safe sign-out.
+import { useState, useEffect } from "react";
+import { Lock, AlertCircle, ShieldAlert, Loader2, LogOut } from "lucide-react";
 import { useAuth } from "@/lib/AuthContext";
-import { ShieldCheck, Lock, AlertTriangle } from "lucide-react";
-import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 
-/**
- * Renders a full-screen blocking modal when `tfaRequired` is true.
- * Mounted once inside AppLayout, above <Outlet />.
- */
 export default function TfaVerifyModal() {
-  const { tfaRequired, verifyTfaPin, signOut, tfaProfile } = useAuth();
-
-  const [pin, setPin]         = useState("");
+  const { verifyTfaPin, signOut, tfaProfile } = useAuth();
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError]     = useState("");
+  const [signingOut, setSigningOut] = useState(false);
+  const [now, setNow] = useState(Date.now());
 
-  if (!tfaRequired) return null;
+  const lockedUntilMs = tfaProfile?.pin_locked_until
+    ? new Date(tfaProfile.pin_locked_until).getTime()
+    : 0;
+  const isLocked = lockedUntilMs > now;
+  const remainingMins = isLocked ? Math.max(1, Math.ceil((lockedUntilMs - now) / 60000)) : 0;
 
-  const isLocked = tfaProfile?.pin_locked_until &&
-    Date.now() < new Date(tfaProfile.pin_locked_until).getTime();
-
-  const attemptsLeft = isLocked
-    ? 0
-    : Math.max(0, 5 - (tfaProfile?.failed_tfa_attempts ?? 0));
+  useEffect(() => {
+    if (!isLocked) return;
+    const t = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(t);
+  }, [isLocked]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (pin.length !== 6 || !/^\d{6}$/.test(pin)) {
-      setError("Enter a 6-digit numeric PIN.");
+    if (pin.length !== 6) {
+      setError("Please enter all 6 digits.");
       return;
     }
     setLoading(true);
     setError("");
     try {
       await verifyTfaPin(pin);
-      toast.success("Identity verified!");
-      setPin("");
     } catch (err) {
-      setError(err.message);
+      setError(err?.message || "Verification failed.");
       setPin("");
     } finally {
       setLoading(false);
     }
   };
 
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    try {
+      await signOut();
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="w-full max-w-sm mx-4 bg-white rounded-2xl shadow-2xl overflow-hidden">
-
-        {/* Header */}
-        <div className="bg-indigo-600 px-6 py-5 text-white text-center">
-          <div className="flex justify-center mb-2">
-            <div className="w-12 h-12 rounded-full bg-white/20 flex items-center justify-center">
-              <ShieldCheck className="w-6 h-6 text-white" />
-            </div>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="tfa-modal-title"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-background/95 backdrop-blur-md p-4"
+    >
+      <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-2xl">
+        <div className="text-center space-y-2">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+            <Lock className="h-6 w-6" />
           </div>
-          <h2 className="text-lg font-bold">Verify Your Identity</h2>
-          <p className="text-indigo-200 text-sm mt-1">
-            Two-factor authentication is required to continue.
+          <h2 id="tfa-modal-title" className="text-lg font-extrabold text-foreground">
+            Security Verification
+          </h2>
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            Enter your 6-digit security PIN to unlock your workspace.
           </p>
         </div>
 
-        {/* Body */}
-        <div className="px-6 py-6">
-          {isLocked ? (
-            <div className="flex flex-col items-center gap-3 text-center">
-              <AlertTriangle className="w-10 h-10 text-red-500" />
-              <p className="font-semibold text-gray-800">PIN Locked</p>
-              <p className="text-sm text-gray-500">
-                Too many failed attempts. Your PIN is locked for 15 minutes.
-              </p>
+        {isLocked ? (
+          <div className="mt-5 rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-center space-y-2">
+            <ShieldAlert className="h-7 w-7 text-destructive mx-auto" />
+            <p className="text-sm font-bold text-destructive">Account Temporarily Locked</p>
+            <p className="text-xs text-muted-foreground">
+              Too many failed attempts. Please wait <strong className="text-foreground">{remainingMins} minute{remainingMins > 1 ? "s" : ""}</strong> and try again.
+            </p>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+            <div>
+              <label htmlFor="tfa-pin-input" className="sr-only">
+                6-digit security PIN
+              </label>
+              <Input
+                id="tfa-pin-input"
+                type="password"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                placeholder="• • • • • •"
+                value={pin}
+                onChange={(e) => {
+                  setPin(e.target.value.replace(/\D/g, "").slice(0, 6));
+                  setError("");
+                }}
+                autoFocus
+                className="h-12 text-center font-mono text-2xl tracking-[0.5em]"
+              />
             </div>
-          ) : (
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  6-Digit PIN
-                </label>
-                {/* Input inline here — no child component, no focus loss */}
-                <div className="relative">
-                  <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={pin}
-                    autoFocus
-                    autoComplete="off"
-                    onChange={(e) => {
-                      const v = e.target.value.replace(/\D/g, "");
-                      if (v.length <= 6) setPin(v);
-                    }}
-                    placeholder="••••••"
-                    className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-center text-xl tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
+
+            {error && (
+              <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
               </div>
+            )}
 
-              {error && (
-                <p className="text-sm text-red-600 flex items-center gap-1">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  {error}
-                </p>
-              )}
+            <Button type="submit" disabled={loading || pin.length !== 6} className="w-full h-11">
+              {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+              Verify &amp; Unlock
+            </Button>
+          </form>
+        )}
 
-              {attemptsLeft < 5 && attemptsLeft > 0 && (
-                <p className="text-xs text-amber-600">
-                  {attemptsLeft} attempt{attemptsLeft !== 1 ? "s" : ""} remaining before lockout.
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={loading || pin.length !== 6}
-                className="w-full bg-indigo-600 text-white py-2.5 rounded-lg font-medium hover:bg-indigo-700 transition disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {loading ? "Verifying…" : "Verify PIN"}
-              </button>
-            </form>
-          )}
-
-          <button
-            onClick={() => signOut()}
-            className="mt-4 w-full text-sm text-gray-500 hover:text-gray-700 transition text-center"
+        <div className="mt-4 pt-4 border-t border-border text-center">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleSignOut}
+            disabled={signingOut}
+            className="text-muted-foreground hover:text-destructive"
           >
+            {signingOut ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogOut className="h-3.5 w-3.5" />}
             Sign out instead
-          </button>
-        </div>
-
-        <div className="px-6 pb-4 text-center">
-          <p className="text-xs text-gray-400">
-            Verification required every 7 days. Forgot your PIN? Sign out and contact support.
-          </p>
+          </Button>
         </div>
       </div>
     </div>

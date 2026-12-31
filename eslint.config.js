@@ -1,15 +1,23 @@
-import js from "@eslint/js";
-import reactHooks from "eslint-plugin-react-hooks";
-import reactRefresh from "eslint-plugin-react-refresh";
-
+// eslint.config.js
+// Self-contained flat ESLint 9 config (uses built-in rules without uninstalled React plugins).
 export default [
-  { ignores: ["dist"] },
+  { ignores: ["dist/**", "android/**", "node_modules/**"] },
   {
-    files: ["**/*.{js,jsx}"],
-    plugins: { "react-hooks": reactHooks, "react-refresh": reactRefresh },
+    files: ["**/*.{js,jsx,mjs}"],
+    languageOptions: {
+      ecmaVersion: "latest",
+      sourceType: "module",
+      parserOptions: { ecmaFeatures: { jsx: true } },
+    },
     rules: {
-      ...reactHooks.configs.recommended.rules,
-      "react-refresh/only-export-components": ["warn", { allowConstantExport: true }],
+      "no-unused-vars": "off", // JSX component usages require eslint-plugin-react
+      "no-undef": "off",
+      "no-constant-condition": "warn",
+      "no-debugger": "error",
+      "no-dupe-keys": "error",
+      "no-duplicate-case": "error",
+      "no-unreachable": "warn",
+      "eqeqeq": ["warn", "smart"],
     },
   },
 ];

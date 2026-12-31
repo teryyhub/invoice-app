@@ -1,268 +1,326 @@
 // src/pages/Login.jsx
-import { useState, useEffect } from "react";
+// Executive Fintech split-screen Auth page with deep sapphire showcase panel,
+// frosted glass form card, segmented mode switcher, and Google OAuth.
+import { useState, useEffect, useRef } from "react";
 import { useNavigate, Link } from "react-router-dom";
+import { Capacitor } from "@capacitor/core";
+import { Loader2, Mail, Lock, ArrowLeft, ShieldCheck, CheckCircle2, Sparkles } from "lucide-react";
 import { useAuth } from "@/lib/AuthContext";
-import { FileText, Chrome, ShieldCheck, Loader2 } from "lucide-react";
-import { Card, CardContent } from "@/components/ui/card";
+import { BrandLogo } from "@/components/shared/PagePrimitives";
+import ThemeToggle from "@/components/layout/ThemeToggle";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { toast } from "sonner";
 
 export default function Login() {
-  const { user, isLoadingAuth, signIn, signUp, signInWithGoogle } = useAuth();
+  const { user, signIn, signUp, signInWithGoogle, requestPasswordReset } = useAuth();
   const navigate = useNavigate();
 
-  const [isSignUp, setIsSignUp] = useState(false);
+  const [mode, setMode] = useState("signin"); // 'signin' | 'signup' | 'forgot'
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [adminCode, setAdminCode] = useState("");
-  const [showAdminCode, setShowAdminCode] = useState(false);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const timerRef = useRef(null);
 
   useEffect(() => {
-    if (user && !isLoadingAuth) {
-      navigate("/dashboard", { replace: true });
-    }
-  }, [user, isLoadingAuth, navigate]);
+    if (user) navigate("/dashboard", { replace: true });
+  }, [user, navigate]);
 
-  const handleGoogleLogin = async () => {
-    setError("");
-    setLoading(true);
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      toast.error("Please enter your email address.");
+      return;
+    }
+
+    setBusy(true);
     try {
-      await signInWithGoogle();
-      navigate("/dashboard", { replace: true });
+      if (mode === "forgot") {
+        await requestPasswordReset(cleanEmail);
+        toast.success(`Password reset link sent to ${cleanEmail}.`);
+        setMode("signin");
+        return;
+      }
+
+      if (password.length < 8 && mode === "signup") {
+        toast.error("Password must be at least 8 characters long.");
+        return;
+      }
+
+      if (mode === "signin") {
+        const { error } = await signIn(cleanEmail, password);
+        if (error) throw error;
+        toast.success("Signed in successfully.");
+        navigate("/dashboard", { replace: true });
+      } else {
+        const { data, error } = await signUp(cleanEmail, password);
+        if (error) throw error;
+        if (data?.session) {
+          toast.success("Account created!");
+          navigate("/dashboard", { replace: true });
+        } else {
+          toast.success("Account created! Check your email for the verification code.");
+          navigate("/verify", { state: { email: cleanEmail } });
+        }
+      }
     } catch (err) {
-      setError(err.message || "Google sign-in failed.");
+      toast.error(err?.message || "Authentication failed.");
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
-  async function handleSubmit(e) {
-    e.preventDefault();
-    setError("");
-    setMessage("");
-    setLoading(true);
-
+  const handleGoogle = async () => {
+    setGoogleBusy(true);
     try {
-      if (isSignUp) {
-        const { error: signUpError } = await signUp(email, password);
-        if (signUpError) throw signUpError;
-        setMessage("Confirmation email sent! Click the link in your inbox.");
-        setTimeout(() => {
-          setIsSignUp(false);
-          setMessage("");
-        }, 6000);
-      } else {
-        const { error: signInError } = await signIn(email, password);
-        if (signInError) throw signInError;
-
-        if (showAdminCode && adminCode.trim()) {
-          try {
-            const { supabase } = await import("@/api/supabaseClient");
-            const { data, error: rpcError } = await supabase.rpc("verify_admin_code", {
-              input_code: adminCode.trim(),
-            });
-            if (rpcError) throw new Error(rpcError.message);
-            if (data !== true) {
-              setError("Invalid admin code.");
-              setLoading(false);
-              return;
-            }
-            navigate("/admin", { replace: true });
-            return;
-          } catch (adminErr) {
-            setError(adminErr.message || "Admin verification failed.");
-            setLoading(false);
-            return;
-          }
-        }
-
+      await signInWithGoogle();
+      if (Capacitor.isNativePlatform()) {
         navigate("/dashboard", { replace: true });
       }
     } catch (err) {
-      setError(err.message || "Something went wrong.");
-    } finally {
-      setLoading(false);
+      toast.error(err?.message || "Google sign-in failed.");
+      setGoogleBusy(false);
     }
-  }
+  };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-3 py-6">
-      <div className="w-full max-w-[320px] space-y-3">
-        {/* Brand Header */}
-        <div className="text-center space-y-1">
-          <div className="w-9 h-9 mx-auto rounded-xl bg-primary text-primary-foreground flex items-center justify-center shadow-xs">
-            <FileText className="w-4 h-4 stroke-[2.2]" />
+    <div className="min-h-dvh grid grid-cols-1 lg:grid-cols-12 bg-transparent text-foreground pt-safe pb-safe">
+      {/* Desktop Deep Sapphire Showcase Panel */}
+      <aside className="hidden lg:flex lg:col-span-5 p-4">
+        <div className="hero-sapphire flex w-full flex-col justify-between rounded-3xl p-9">
+          <div aria-hidden="true" className="pointer-events-none absolute inset-0 dot-grid opacity-20" />
+          <div className="relative flex items-center justify-between">
+            <Link to="/" className="focus-visible:outline-none">
+              <BrandLogo showSub inverse size="lg" />
+            </Link>
+            <span className="inline-flex items-center gap-1 rounded-full bg-white/15 border border-white/20 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-sky-200">
+              <Sparkles className="h-3 w-3" /> v2 Suite
+            </span>
           </div>
-          <h1 className="text-base font-bold tracking-tight text-foreground leading-tight">
-            CM Invoice
-          </h1>
-          <p className="text-[11px] text-muted-foreground leading-tight">
-            {isSignUp ? "Create merchant account" : "Sign in to your ledger"}
+
+          <div className="relative space-y-6 my-8">
+            <h2 className="text-3xl font-extrabold leading-[1.12] tracking-[-0.03em] text-white">
+              Executive retail billing &amp; finance in one calm workspace.
+            </h2>
+            <ul className="space-y-3 text-sm text-white/90">
+              <li className="flex items-center gap-3">
+                <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-emerald-400/20 text-emerald-300 shrink-0">
+                  <CheckCircle2 className="h-4 w-4" />
+                </span>
+                Exact paisa-balanced 18% GST splits
+              </li>
+              <li className="flex items-center gap-3">
+                <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-sky-400/20 text-sky-300 shrink-0">
+                  <CheckCircle2 className="h-4 w-4" />
+                </span>
+                Smart Auto / Floor / Ceil EMI schedules
+              </li>
+              <li className="flex items-center gap-3">
+                <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-cyan-400/20 text-cyan-300 shrink-0">
+                  <CheckCircle2 className="h-4 w-4" />
+                </span>
+                Gap-free slab incentive simulation
+              </li>
+              <li className="flex items-center gap-3">
+                <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-white/15 text-white shrink-0">
+                  <ShieldCheck className="h-4 w-4" />
+                </span>
+                Protected by 6-digit 2FA PIN &amp; RLS
+              </li>
+            </ul>
+
+            {/* Floating mini summary card */}
+            <div className="rounded-2xl border border-white/15 bg-white/10 backdrop-blur-md p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-sky-200">
+                <span>Sample Smart Split</span>
+                <span>Exact</span>
+              </div>
+              <div className="flex items-baseline justify-between font-mono text-white">
+                <span className="text-xl font-extrabold">₹27,049</span>
+                <span className="text-xs text-white/80">7 × ₹3,381 + ₹3,382</span>
+              </div>
+            </div>
+          </div>
+
+          <p className="relative text-xs text-white/70">
+            &copy; {new Date().getFullYear()} CM Invoice · Business &amp; GST Suite
           </p>
         </div>
+      </aside>
 
-        {/* Compact Form Card */}
-        <Card className="rounded-xl border-border/80 shadow-none bg-card">
-          <CardContent className="p-3.5 space-y-2.5">
-            <form onSubmit={handleSubmit} className="space-y-2">
-              <div className="space-y-0.5">
-                <label
-                  htmlFor="email"
-                  className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block"
+      {/* Right Frosted Auth Form Panel */}
+      <div className="lg:col-span-7 flex flex-col">
+        <div className="flex items-center justify-between px-4 sm:px-8 py-4">
+          <Button asChild variant="ghost" size="sm">
+            <Link to="/">
+              <ArrowLeft className="h-3.5 w-3.5" /> Home
+            </Link>
+          </Button>
+          <ThemeToggle />
+        </div>
+
+        <div className="flex-1 flex items-center justify-center px-4 sm:px-8 py-6">
+          <div className="w-full max-w-[420px] rounded-3xl surface-glass p-6 sm:p-8 shadow-elevated space-y-6 animate-fade-up">
+            <div className="lg:hidden flex justify-center">
+              <BrandLogo showSub size="lg" />
+            </div>
+
+            {mode !== "forgot" && (
+              <div className="grid grid-cols-2 rounded-xl border border-border/70 bg-muted/55 p-1">
+                <button
+                  type="button"
+                  onClick={() => setMode("signin")}
+                  className={`rounded-lg py-2 text-xs font-bold transition-all ${
+                    mode === "signin"
+                      ? "bg-card text-foreground shadow-soft"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
                 >
-                  Email
-                </label>
-                <input
-                  id="email"
-                  type="email"
-                  required
-                  autoComplete="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.com"
-                  disabled={loading}
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-primary transition-colors disabled:opacity-50"
-                />
-              </div>
-
-              <div className="space-y-0.5">
-                <label
-                  htmlFor="password"
-                  className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block"
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode("signup")}
+                  className={`rounded-lg py-2 text-xs font-bold transition-all ${
+                    mode === "signup"
+                      ? "bg-card text-foreground shadow-soft"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
                 >
-                  Password
-                </label>
-                <input
-                  id="password"
-                  type="password"
-                  required
-                  autoComplete={isSignUp ? "new-password" : "current-password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  disabled={loading}
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-primary transition-colors disabled:opacity-50"
-                />
+                  Create Account
+                </button>
               </div>
+            )}
 
-              {/* Secret Admin Pin Field */}
-              {!isSignUp && showAdminCode && (
-                <div className="space-y-0.5 animate-in fade-in duration-150">
-                  <label
-                    htmlFor="adminCode"
-                    className="text-[10px] font-bold uppercase tracking-wider text-primary flex items-center gap-1 block"
-                  >
-                    <ShieldCheck className="w-3 h-3" />
-                    Admin Code
-                  </label>
-                  <input
-                    id="adminCode"
-                    type="password"
-                    autoComplete="off"
-                    value={adminCode}
-                    onChange={(e) => setAdminCode(e.target.value)}
-                    placeholder="Enter security code"
-                    disabled={loading}
-                    className="w-full rounded-md border border-primary/30 bg-primary/5 px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-primary transition-colors"
+            <div className="space-y-1">
+              <h1 className="text-2xl font-extrabold tracking-[-0.03em] text-foreground">
+                {mode === "signin"
+                  ? "Welcome back"
+                  : mode === "signup"
+                  ? "Create your account"
+                  : "Reset password"}
+              </h1>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                {mode === "signin"
+                  ? "Enter your email and password to open your merchant workspace."
+                  : mode === "signup"
+                  ? "Start issuing exact GST invoices and tracking incentives in minutes."
+                  : "We will send a password recovery link to your registered email."}
+              </p>
+            </div>
+
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div className="space-y-1.5">
+                <Label htmlFor="login-email">Email Address</Label>
+                <div className="relative">
+                  <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                  <Input
+                    id="login-email"
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@store.com"
+                    className="pl-10 h-11"
+                    required
                   />
+                </div>
+              </div>
+
+              {mode !== "forgot" && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <Label htmlFor="login-password">Password</Label>
+                    {mode === "signin" && (
+                      <button
+                        type="button"
+                        onClick={() => setMode("forgot")}
+                        className="text-xs font-semibold text-primary hover:underline"
+                      >
+                        Forgot password?
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                    <Input
+                      id="login-password"
+                      type="password"
+                      autoComplete={mode === "signin" ? "current-password" : "new-password"}
+                      minLength={mode === "signup" ? 8 : undefined}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="pl-10 h-11"
+                      required
+                    />
+                  </div>
                 </div>
               )}
 
-              {error && (
-                <p className="text-[10px] text-destructive bg-destructive/10 rounded px-2 py-1 leading-snug">
-                  {error}
-                </p>
-              )}
-              {message && (
-                <p className="text-[10px] text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 rounded px-2 py-1 leading-snug">
-                  {message}
-                </p>
-              )}
-
-              <Button
-                type="submit"
-                disabled={loading}
-                className="w-full h-8 px-3 text-xs font-semibold gap-1.5 rounded-lg shadow-none mt-1 active:scale-98 transition-transform"
-              >
-                {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-                <span>{loading ? "Processing..." : isSignUp ? "Create Account" : "Sign In"}</span>
+              <Button type="submit" disabled={busy || googleBusy} className="w-full h-11 shadow-glow">
+                {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                {mode === "signin" ? "Sign In" : mode === "signup" ? "Create Account" : "Send Reset Link"}
               </Button>
             </form>
 
-            {/* SSO Divider */}
-            <div className="relative my-2">
-              <div className="absolute inset-0 flex items-center">
-                <span className="w-full border-t border-border/60" />
-              </div>
-              <div className="relative flex justify-center text-[9px] uppercase tracking-wider">
-                <span className="bg-card px-1.5 text-muted-foreground">Or</span>
-              </div>
-            </div>
+            {mode !== "forgot" && (
+              <>
+                <div className="relative">
+                  <div className="absolute inset-0 flex items-center">
+                    <span className="w-full border-t border-border/80" />
+                  </div>
+                  <div className="relative flex justify-center text-[10px] uppercase font-bold tracking-[0.14em]">
+                    <span className="bg-card px-2.5 text-muted-foreground rounded-full">
+                      Or continue with
+                    </span>
+                  </div>
+                </div>
 
-            {/* Google Login Button */}
-            <Button
-              type="button"
-              variant="outline"
-              disabled={loading}
-              onClick={handleGoogleLogin}
-              className="w-full h-8 px-2.5 text-xs gap-1.5 font-medium rounded-lg shadow-none"
-            >
-              <Chrome className="w-3.5 h-3.5" />
-              <span>Google Account</span>
-            </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleGoogle}
+                  disabled={busy || googleBusy}
+                  className="w-full h-11"
+                >
+                  {googleBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
+                      <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z" />
+                      <path fill="#34A853" d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.22 1.18-3.25 0-6.01-2.19-7-5.14H1.01v3.14C3.05 21.2 7.21 24 12 24z" />
+                      <path fill="#FBBC05" d="M5 14.03c-.25-.74-.39-1.53-.39-2.34s.14-1.6.39-2.34V6.21H1.01C.37 7.49 0 8.95 0 11.69s.37 4.2 1.01 5.48L5 14.03z" />
+                      <path fill="#EA4335" d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.08 1.19 15.3 0 12 0 7.21 0 3.05 2.8 1.01 6.86L5 10c.99-2.95 3.75-5.25 7-5.25z" />
+                    </svg>
+                  )}
+                  Continue with Google
+                </Button>
+              </>
+            )}
 
-            {/* Footer switcher & subtle admin trigger */}
-            <div className="flex items-center justify-between pt-1 border-t border-border/50 text-[11px]">
-              <p className="text-muted-foreground">
-                {isSignUp ? "Registered?" : "New merchant?"}{" "}
+            {mode === "forgot" && (
+              <div className="text-center">
                 <button
                   type="button"
-                  onClick={() => {
-                    setIsSignUp(!isSignUp);
-                    setError("");
-                    setMessage("");
-                    setShowAdminCode(false);
-                    setAdminCode("");
-                  }}
-                  className="text-primary font-semibold hover:underline ml-0.5"
+                  onClick={() => setMode("signin")}
+                  className="text-xs font-bold text-primary hover:underline"
                 >
-                  {isSignUp ? "Sign In" : "Register"}
+                  Back to Sign In
                 </button>
-              </p>
-
-              {!isSignUp && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAdminCode((v) => !v);
-                    setAdminCode("");
-                  }}
-                  className="text-muted-foreground/30 hover:text-primary transition-colors p-1"
-                  title="Admin authorization"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            {/* Public Home, Privacy Policy & Terms links */}
-            <div className="flex items-center justify-center gap-2.5 pt-1.5 border-t border-border/50 text-[10px] text-muted-foreground">
-              <Link to="/" className="hover:text-primary hover:underline">
-                Home
-              </Link>
-              <span>•</span>
-              <Link to="/privacypolicy" className="hover:text-primary hover:underline">
-                Privacy Policy
-              </Link>
-              <span>•</span>
-              <Link to="/termsofservice" className="hover:text-primary hover:underline">
-                Terms of Service
-              </Link>
-            </div>
-          </CardContent>
-        </Card>
+              </div>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );

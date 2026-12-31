@@ -1,187 +1,209 @@
 // src/pages/CustomerDetail.jsx
-import React, { useMemo } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+// Redesigned Customer Profile page supporting "__unknown__" bucket, normalized mobiles,
+// Call/WhatsApp links, Add-ons Spend KPI, invoice_date sorting, and keyboard-accessible rows.
+import { useMemo } from "react";
+import { useParams, useNavigate, Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
+import {
+  ArrowLeft,
+  Phone,
+  MessageCircle,
+  MapPin,
+  Receipt,
+  IndianRupee,
+  PackagePlus,
+  CalendarClock,
+  ExternalLink,
+} from "lucide-react";
 import { Invoice } from "@/api/invoices";
 import { VendorProfile } from "@/api/vendorProfiles";
 import { useAuth } from "@/lib/AuthContext";
-import { Card, CardContent } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
+import { parseAddons } from "@/lib/addons";
+import { formatINR, toNumber } from "@/lib/domain/gst";
+import { formatDateIN, getInvoiceTimestamp } from "@/lib/domain/dates";
+import { buildVendorLookup, normalizeMobile, resolveInvoiceVendor } from "@/lib/domain/vendor";
+import { UNKNOWN_MOBILE_SLUG } from "./Customers";
 import {
-  ChevronLeft,
-  FileText,
-  Smartphone,
-  Calendar,
-  Building,
-  Phone,
-  ArrowRight,
-} from "lucide-react";
-import { format, isValid } from "date-fns";
+  StatCard,
+  SectionCard,
+  EmptyState,
+  ErrorState,
+  LoadingScreen,
+} from "@/components/shared/PagePrimitives";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 
 export default function CustomerDetail() {
   const { mobile } = useParams();
   const navigate = useNavigate();
   const { user } = useAuth();
 
-  const { data: invoices = [], isLoading: loadingInvoices } = useQuery({
+  const decodedKey = decodeURIComponent(mobile || "");
+  const isUnknownBucket = decodedKey === UNKNOWN_MOBILE_SLUG || decodedKey.toLowerCase() === "unknown";
+  const normalizedTarget = isUnknownBucket ? "" : normalizeMobile(decodedKey);
+
+  const {
+    data: invoices = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ["invoices", user?.id],
-    queryFn: () => Invoice.list(99999),
+    queryFn: () => Invoice.list(10000),
     enabled: !!user?.id,
     staleTime: Infinity,
   });
 
   const { data: vendors = [] } = useQuery({
-    queryKey: ["vendors", user?.id],
-    queryFn: () => VendorProfile.list(100),
+    queryKey: ["vendor-profiles", user?.id],
+    queryFn: () => VendorProfile.list(500),
     enabled: !!user?.id,
     staleTime: Infinity,
   });
 
-  const vendorMap = useMemo(() => {
-    const m = {};
-    vendors.forEach((v) => {
-      const isCdap = /^CDAP\d+$/i.test((v.vendor_name || "").trim());
-      m[v.id] = isCdap ? (v.address || v.vendor_name) : v.vendor_name;
-    });
-    return m;
-  }, [vendors]);
+  const vendorLookup = useMemo(() => buildVendorLookup(vendors), [vendors]);
 
   const customerInvoices = useMemo(() => {
-    return invoices.filter((inv) => String(inv.customer_mobile) === String(mobile));
-  }, [invoices, mobile]);
+    return invoices
+      .filter((inv) => {
+        const invMob = normalizeMobile(inv.customer_mobile);
+        if (isUnknownBucket) return !invMob;
+        return invMob === normalizedTarget;
+      })
+      .sort((a, b) => {
+        const ta = getInvoiceTimestamp(a);
+        const tb = getInvoiceTimestamp(b);
+        return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+      });
+  }, [invoices, isUnknownBucket, normalizedTarget]);
 
-  const customerSummary = useMemo(() => {
-    if (customerInvoices.length === 0) return { name: "Unknown Customer", address: "—", totalSpent: 0 };
-    const first = customerInvoices[0];
-    const totalSpent = customerInvoices.reduce((sum, inv) => sum + (Number(inv.grand_total) || 0), 0);
+  const summary = useMemo(() => {
+    let totalSpent = 0;
+    let totalAddons = 0;
+    let name = "";
+    let address = "";
+    for (const inv of customerInvoices) {
+      totalSpent += toNumber(inv.grand_total, 0);
+      totalAddons += parseAddons(inv.addons, { fallbackProductPrice: toNumber(inv.product_price, 0) })
+        .reduce((s, a) => s + toNumber(a.amount, 0), 0);
+      if (!name && inv.customer_name?.trim()) name = inv.customer_name.trim();
+      if (!address && inv.customer_address?.trim()) address = inv.customer_address.trim();
+    }
     return {
-      name: first.customer_name || "Unknown Customer",
-      address: first.customer_address || "—",
+      name: name || (isUnknownBucket ? "Customers without mobile" : "Customer"),
+      address,
       totalSpent,
+      totalAddons,
+      count: customerInvoices.length,
+      lastDate: customerInvoices[0] ? customerInvoices[0].invoice_date || customerInvoices[0].created_at : null,
     };
-  }, [customerInvoices]);
+  }, [customerInvoices, isUnknownBucket]);
 
-  if (loadingInvoices) {
-    return (
-      <div className="flex items-center justify-center py-16">
-        <div className="w-5 h-5 border-2 border-primary/20 border-t-primary rounded-full animate-spin" />
-      </div>
-    );
+  const handleBack = () => {
+    if (window.history.length > 1) navigate(-1);
+    else navigate("/customers");
+  };
+
+  if (isLoading) return <LoadingScreen label="Loading customer history..." />;
+  if (isError) {
+    return <ErrorState title="Unable to load customer" message={error?.message} onRetry={() => refetch()} />;
   }
 
   return (
-    <div className="space-y-3 max-w-4xl mx-auto text-xs">
-      {/* Top Bar Navigation */}
-      <div className="flex items-center gap-2">
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => navigate(-1)}
-          className="h-7 px-2 gap-1 text-muted-foreground hover:text-foreground"
-        >
-          <ChevronLeft className="w-4 h-4" />
-          <span>Back</span>
+    <div className="space-y-6 animate-fade-up">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button variant="ghost" size="sm" onClick={handleBack}>
+          <ArrowLeft className="h-4 w-4" /> Back to Customers
         </Button>
+
+        {!isUnknownBucket && normalizedTarget && (
+          <div className="flex items-center gap-2">
+            <Button asChild size="sm" variant="outline">
+              <a href={`tel:${normalizedTarget}`}>
+                <Phone className="h-3.5 w-3.5" /> Call
+              </a>
+            </Button>
+            <Button asChild size="sm" variant="success">
+              <a
+                href={`https://wa.me/91${normalizedTarget}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <MessageCircle className="h-3.5 w-3.5" /> WhatsApp
+              </a>
+            </Button>
+          </div>
+        )}
       </div>
 
-      {/* Customer Header Card */}
-      <Card className="rounded-lg border-border/80 shadow-none bg-card">
-        <CardContent className="p-4 space-y-2">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h1 className="text-base font-bold text-foreground">{customerSummary.name}</h1>
-              <div className="flex items-center gap-2 text-muted-foreground mt-0.5 font-mono text-[11px]">
-                <span className="flex items-center gap-1">
-                  <Phone className="w-3 h-3 text-primary" /> {mobile}
-                </span>
-                <span>·</span>
-                <span>{customerSummary.address}</span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3 bg-muted/40 p-2.5 rounded-lg border border-border/60 shrink-0">
-              <div>
-                <p className="text-[12px] uppercase tracking-wider text-muted-foreground font-semibold">Total Bills</p>
-                <p className="font-bold text-sm text-foreground">{customerInvoices.length}</p>
-              </div>
-              <div className="h-7 w-px bg-border/80" />
-              <div>
-                <p className="text-[12px] uppercase tracking-wider text-muted-foreground font-semibold">Total Spent</p>
-                <p className="font-black text-sm text-primary font-mono">
-                  ₹{customerSummary.totalSpent.toLocaleString("en-IN")}
-                </p>
-              </div>
-            </div>
+      {/* Profile Hero */}
+      <div className="hero-sapphire rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center gap-4">
+        <div className="relative flex h-16 w-16 shrink-0 items-center justify-center rounded-2xl bg-white/15 border border-white/25 text-white text-2xl font-extrabold backdrop-blur-md">
+          {(summary.name[0] || "C").toUpperCase()}
+        </div>
+        <div className="relative min-w-0 space-y-1">
+          <p className="eyebrow text-sky-200">Customer Profile</p>
+          <h1 className="text-2xl font-extrabold text-white tracking-tight break-words">{summary.name}</h1>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-white/80">
+            <span className="font-mono font-semibold text-white">{isUnknownBucket ? "No mobile recorded" : normalizedTarget}</span>
+            {summary.address && (
+              <span className="inline-flex items-start gap-1 break-words max-w-xl">
+                <MapPin className="h-3.5 w-3.5 shrink-0 mt-0.5 text-sky-200" /> {summary.address}
+              </span>
+            )}
           </div>
-        </CardContent>
-      </Card>
+        </div>
+      </div>
 
-      {/* Linked Invoices Section */}
-      <div className="space-y-2">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground px-0.5">
-          Linked Invoices ({customerInvoices.length})
-        </h2>
+      {/* KPI Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <StatCard label="Total Spent" value={formatINR(Math.round(summary.totalSpent))} icon={IndianRupee} tone="primary" />
+        <StatCard label="Invoices" value={summary.count.toLocaleString("en-IN")} icon={Receipt} tone="info" />
+        <StatCard label="Add-ons Spend" value={formatINR(Math.round(summary.totalAddons))} icon={PackagePlus} tone="success" />
+        <StatCard label="Last Purchase" value={formatDateIN(summary.lastDate)} icon={CalendarClock} tone="warning" />
+      </div>
 
+      {/* Purchase History */}
+      <SectionCard title="Purchase History" description="Sorted newest invoice date first.">
         {customerInvoices.length === 0 ? (
-          <Card className="rounded-lg border-dashed border-border/80 shadow-none">
-            <CardContent className="py-8 text-center text-muted-foreground">
-              No invoices found for this mobile number.
-            </CardContent>
-          </Card>
+          <EmptyState icon={Receipt} title="No invoices found" description="No bills matched this customer mobile." />
         ) : (
-          <div className="space-y-1.5">
+          <div className="space-y-2.5">
             {customerInvoices.map((inv) => {
-              const dateObj = inv.invoice_date ? new Date(inv.invoice_date) : null;
-              const dateStr = dateObj && isValid(dateObj) ? format(dateObj, "dd/MM/yyyy") : "—";
-              const vendorName = vendorMap[inv.vendor_id] || "Store";
-
+              const v = resolveInvoiceVendor(inv, vendorLookup);
+              const addons = parseAddons(inv.addons, { fallbackProductPrice: toNumber(inv.product_price, 0) });
               return (
-                <Card
+                <Link
                   key={inv.id}
-                  onClick={() => navigate(`/invoice/${inv.id}`)}
-                  className="rounded-lg border-border/80 shadow-none hover:border-primary/50 transition-colors cursor-pointer bg-card"
+                  to={`/invoice/${inv.id}`}
+                  className="group flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl surface-card surface-card-interactive p-3.5"
                 >
-                  <CardContent className="p-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-bold text-xs font-mono text-foreground">
-                          {inv.invoice_number || "Draft Invoice"}
-                        </span>
-                        <span className="text-[12px] bg-muted text-muted-foreground px-1.5 py-0.5 rounded font-medium">
-                          {vendorName}
-                        </span>
-                      </div>
-
-                      {inv.product_model && (
-                        <div className="flex items-center gap-1 text-foreground font-medium">
-                          <Smartphone className="w-3 h-3 text-primary shrink-0" />
-                          <span className="truncate">{inv.product_model}</span>
-                        </div>
-                      )}
-
-                      <div className="flex items-center gap-3 text-[10px] text-muted-foreground font-mono">
-                        <span className="flex items-center gap-1">
-                          <Calendar className="w-3 h-3" /> {dateStr}
-                        </span>
-                        {inv.imei_serial && <span>IMEI: {inv.imei_serial}</span>}
-                      </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-primary">{inv.invoice_number}</span>
+                      <span className="text-[11px] text-muted-foreground num">{formatDateIN(inv.invoice_date || inv.created_at)}</span>
+                      {addons.length > 0 && <Badge variant="success">+{addons.length} add-on</Badge>}
                     </div>
-
-                    <div className="flex items-center gap-3 shrink-0 text-right">
-                      <div>
-                        <p className="font-black text-xs text-foreground font-mono">
-                          ₹{Number(inv.grand_total || 0).toLocaleString("en-IN")}
-                        </p>
-                      </div>
-                      <ArrowRight className="w-4 h-4 text-muted-foreground/50" />
+                    <div className="text-sm font-semibold text-foreground truncate">
+                      {inv.product_model || inv.product_description || "Electronic Item"}
                     </div>
-                  </CardContent>
-                </Card>
+                    <div className="text-[11px] text-muted-foreground truncate">
+                      {v.name}{inv.imei_serial ? ` · IMEI ${inv.imei_serial}` : ""}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-sm font-extrabold text-foreground num">
+                      {formatINR(toNumber(inv.grand_total), { maxDecimals: 2 })}
+                    </span>
+                    <ExternalLink className="h-3.5 w-3.5 text-muted-foreground group-hover:text-primary" />
+                  </div>
+                </Link>
               );
             })}
           </div>
         )}
-      </div>
+      </SectionCard>
     </div>
   );
 }

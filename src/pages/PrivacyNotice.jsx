@@ -1,104 +1,82 @@
-// src/pages/PrivacyPolicy.jsx
+// src/pages/PrivacyNotice.jsx
 import { Link } from "react-router-dom";
-import { FileText, ArrowLeft } from "lucide-react";
+import { ArrowLeft, ShieldCheck } from "lucide-react";
+import { useAuth } from "@/lib/AuthContext";
+import { SectionCard } from "@/components/shared/PagePrimitives";
+import { Button } from "@/components/ui/button";
 
-export default function PrivacyPolicy() {
+export default function PrivacyNotice() {
+  const { user } = useAuth();
+
   return (
-    <div className="min-h-screen bg-background text-foreground px-4 py-8">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <div className="flex items-center justify-between border-b border-border pb-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-primary text-primary-foreground flex items-center justify-center">
-              <FileText className="w-4 h-4" />
-            </div>
-            <div>
-              <h1 className="text-lg font-bold tracking-tight">CM Invoice — Privacy Policy</h1>
-              <p className="text-xs text-muted-foreground">Last updated: November 2026</p>
-            </div>
-          </div>
-          <Link
-            to="/login"
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            Back to Sign In
+    <div className="max-w-3xl mx-auto space-y-5 animate-fade-up">
+      <div className="flex items-center justify-between">
+        <Button asChild variant="ghost" size="sm">
+          <Link to={user ? "/dashboard" : "/"}>
+            <ArrowLeft className="h-4 w-4" /> Back
           </Link>
-        </div>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">1. Overview</h2>
-          <p>
-            CM Invoice (&quot;we&quot;, &quot;our&quot;, or &quot;us&quot;) operates the CM Invoice web application at{" "}
-            <span className="text-foreground font-medium">https://sivacholainvoices.vercel.app/</span> and the
-            CM Invoice Android mobile application. This Privacy Policy explains how we collect, use, store,
-            and protect your information when you use our billing, invoice generation, customer ledger, and
-            EMI/incentive calculation services.
-          </p>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">2. Information We Collect</h2>
-          <ul className="list-disc pl-5 space-y-1">
-            <li>
-              <strong className="text-foreground">Account &amp; Authentication Data:</strong> When you register or
-              sign in using email/password or Google Sign-In, we receive your email address, name, and basic
-              Google profile identifier to authenticate your account.
-            </li>
-            <li>
-              <strong className="text-foreground">Business &amp; Invoice Records:</strong> Store/vendor details
-              (business name, GSTIN, address, contact number), generated GST invoices, product/IMEI/SKU
-              entries, and customer names/mobile numbers entered by you for billing and ledger management.
-            </li>
-            <li>
-              <strong className="text-foreground">Technical &amp; Session Data:</strong> Device type, app version,
-              and authentication session tokens stored locally on your device to keep you signed in securely.
-            </li>
-          </ul>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">3. How We Use Your Information</h2>
-          <ul className="list-disc pl-5 space-y-1">
-            <li>To authenticate users and maintain secure access to merchant ledgers and customer portals.</li>
-            <li>To generate, store, print, and export GST invoices, reports, and repayment schedules.</li>
-            <li>To sync your business data reliably across web and Android devices.</li>
-          </ul>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">4. Data Storage &amp; Third-Party Services</h2>
-          <p>
-            Your account and application records are securely hosted using Supabase (PostgreSQL database and
-            authentication infrastructure) with row-level access controls. We do not sell, rent, or trade your
-            personal information or customer billing data to third parties or advertisers.
-          </p>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">5. Data Retention &amp; Deletion</h2>
-          <p>
-            You retain full ownership of the invoices, customer records, and vendor settings you create in CM
-            Invoice. You may edit or delete your records directly inside the app at any time, or contact us to
-            request complete deletion of your account and associated data.
-          </p>
-        </section>
-
-        <section className="space-y-2 text-sm leading-relaxed text-muted-foreground">
-          <h2 className="text-base font-semibold text-foreground">6. Contact Us</h2>
-          <p>
-            If you have any questions about this Privacy Policy or your data, please contact the CM Invoice
-            administrator via the support details listed in your merchant profile or at{" "}
-            <span className="text-foreground font-medium">sivacholainvoices.vercel.app</span>.
-          </p>
-        </section>
-
-        <div className="pt-4 border-t border-border flex items-center justify-between text-xs text-muted-foreground">
-          <span>© {new Date().getFullYear()} CM Invoice</span>
-          <Link to="/termsofservice" className="text-primary hover:underline">
-            Terms of Service
-          </Link>
-        </div>
+        </Button>
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-primary">
+          <ShieldCheck className="h-4 w-4" /> Privacy Policy
+        </span>
       </div>
+
+      <SectionCard
+        title="CM Invoice — Privacy Policy"
+        description="Effective date: December 2026"
+      >
+        <div className="space-y-4 text-sm text-muted-foreground leading-relaxed">
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">1. Information We Collect</h3>
+            <p>
+              We store account authentication details (email and profile metadata), vendor billing profiles
+              (business name, dealer code, GSTIN, address, and optional stamp image), invoice records,
+              and uploaded Delivery Order documents solely to operate billing and reporting features.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">2. Local On-Device Storage</h3>
+            <p>
+              To support faster startup and offline sync readiness, CM Invoice may cache session metadata,
+              theme preferences, EMI billing day settings, and invoice records in browser storage
+              (<code className="font-mono text-xs text-foreground">localStorage</code> /{" "}
+              <code className="font-mono text-xs text-foreground">IndexedDB</code>). Local data is scoped per
+              signed-in account and cleared when fully synced during sign-out.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">3. File Uploads &amp; Security</h3>
+            <p>
+              Uploaded Delivery Orders and vendor stamps are stored in cloud object storage scoped to your
+              account. Access control, tenant isolation, and optional 6-digit 2FA PIN protection help prevent
+              unauthorized access.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">4. Data Sharing &amp; Deletion</h3>
+            <p>
+              We do not sell personal data or share merchant records with advertisers. You may delete vendor
+              profiles, invoices, or request full account deletion through your administrator or support contact.
+            </p>
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="text-sm font-bold text-foreground">5. Contact</h3>
+            <p>
+              For privacy or data requests, contact the application administrator via{" "}
+              <a
+                href="mailto:sivp1401@gmail.com"
+                className="font-semibold text-primary hover:underline"
+              >
+                sivp1401@gmail.com
+              </a>.
+            </p>
+          </section>
+        </div>
+      </SectionCard>
     </div>
   );
 }

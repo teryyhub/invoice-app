@@ -1,954 +1,574 @@
 // src/pages/InvoiceView.jsx
-import React, { useRef, useState, useEffect, useCallback } from "react";
+// Redesigned Invoice View with multi-page PDF export (allowTaint: false + useCORS: true),
+// safe Android cache+Share export, accurate ACKO resolution, and full cache invalidation.
+import { useState, useRef, useEffect } from "react";
+import { useParams, useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useParams, Link, useNavigate } from "react-router-dom";
-import { Invoice } from "@/api/invoices";
-import { VendorProfile } from "@/api/vendorProfiles";
-import { Button } from "@/components/ui/button";
+import html2canvas from "html2canvas";
+import { jsPDF } from "jspdf";
 import {
   ArrowLeft,
   Download,
+  Image as ImageIcon,
+  Share2,
+  Printer,
   Trash2,
+  ShieldPlus,
+  Calculator,
   ZoomIn,
   ZoomOut,
-  Maximize2,
-  Stamp,
   Loader2,
-  AlertCircle,
-  Share2,
-  Edit3,
-  Calculator,
-  Printer,
 } from "lucide-react";
-import InvoiceTemplate from "@/components/invoice/InvoiceTemplate";
-import html2canvas from "html2canvas";
-import jspdf from "jspdf";
-import { Capacitor } from "@capacitor/core";
-import { toast } from "sonner";
-import { Filesystem, Directory } from "@capacitor/filesystem";
-import { Share } from "@capacitor/share";
+import { Invoice, patchInvoiceInCache, removeInvoicesFromCache } from "@/api/invoices";
+import { VendorProfile } from "@/api/vendorProfiles";
+import { useAuth } from "@/lib/AuthContext";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+  ACKO_ID,
+  AVAILABLE_ADDONS,
+  calculateAckoPlan,
+  compileAddonsFromIds,
+  resolveInvoiceAddons,
+} from "@/lib/addons";
+import { formatINR, sanitizeFileName, toNumber } from "@/lib/domain/gst";
+import { exportFile, isShareCancelled } from "@/lib/domain/exports";
+import { MAX_EMI_TENURE } from "@/lib/domain/emi";
+import InvoiceTemplate from "@/components/invoice/InvoiceTemplate";
+import { ErrorState, LoadingScreen } from "@/components/shared/PagePrimitives";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogFooter,
 } from "@/components/ui/dialog";
-
-const INVOICE_NATURAL_WIDTH = 794;
-
-function calculateAckoPlan(price) {
-  const p = parseFloat(price) || 0;
-  if (p >= 10000 && p <= 15000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 999 };
-  if (p > 15000 && p <= 20000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 1399 };
-  if (p > 20000 && p <= 25000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 1799 };
-  if (p > 25000 && p <= 30000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 2199 };
-  if (p > 30000 && p <= 35000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 2499 };
-  if (p > 35000 && p <= 50000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 3299 };
-  if (p > 50000 && p <= 70000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 4699 };
-  if (p > 70000 && p <= 100000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 6599 };
-  if (p > 100000 && p <= 120000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 8499 };
-  if (p > 120000 && p <= 140000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 9999 };
-  if (p > 140000 && p <= 160000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 11599 };
-  if (p > 160000 && p <= 180000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 13099 };
-  if (p > 180000 && p <= 200000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 14599 };
-  return null;
-}
-
-const AVAILABLE_ADDONS = [
-  { id: "one_assist", name: "ONE ASSIST HOME ASSURE", amount: 1099 },
-  { id: "anmol_xpress", name: "ANMOL XPRESS HEALTH", amount: 799 },
-  { id: "hdfc_suraksha", name: "HDFC LIFE JEEVAN SURAKSHA", amount: 745 },
-];
-
-function parseSchemeCode(scheme) {
-  const m = String(scheme || "").toUpperCase().match(/_(\d{2,4})$/);
-  if (!m) return null;
-  const total = parseInt(m[1].slice(0, -1), 10);
-  const advance = parseInt(m[1].slice(-1), 10);
-  const tenure = total - advance;
-  return tenure > 0 && tenure <= 36 ? { total, advance, tenure } : null;
-}
-
-function resolveTenure(invoice) {
-  const saved = Number(invoice?.tenure);
-  if (saved > 0) return saved;
-  const parsed = parseSchemeCode(invoice?.scheme_name);
-  return parsed ? parsed.tenure : 0;
-}
-
-async function saveToDownloadsFolder(fileName, base64Data) {
-  try {
-    if (Capacitor.getPlatform() === "android") {
-      const perm = await Filesystem.requestPermissions();
-      if (perm.publicStorage !== "granted") {
-        toast.error("Storage permission is required to save to Download/CM Invoice/.", {
-          duration: 8000,
-        });
-        return;
-      }
-    }
-
-    const relativePath = `Download/CM Invoice/${fileName}`;
-    await Filesystem.writeFile({
-      path: relativePath,
-      data: base64Data,
-      directory: Directory.ExternalStorage,
-      recursive: true,
-    });
-
-    toast.success(`Saved to ${relativePath}`, { duration: 5000 });
-  } catch (err) {
-    const msg = String(err?.message || err);
-    toast.error("Save failed: " + msg, { duration: 10000 });
-    throw err;
-  }
-}
+import { toast } from "sonner";
 
 export default function InvoiceView() {
-  const { id: invoiceId } = useParams();
-  const invoiceRef = useRef(null);
-  const containerNodeRef = useRef(null);
+  const { id } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const templateRef = useRef(null);
 
+  const [exporting, setExporting] = useState("");
   const [stampScale, setStampScale] = useState(1);
-  const [zoom, setZoom] = useState(1);
-  const [isCapturing, setIsCapturing] = useState(false);
-  const [loadTimedOut, setLoadTimedOut] = useState(false);
-  const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
-
-  // EMI & Tenure prompt modal states
-  const [isEmiModalOpen, setIsEmiModalOpen] = useState(false);
-  const [inputTenure, setInputTenure] = useState("");
-  const [inputNetLoan, setInputNetLoan] = useState("");
-
-  const [selectedAddons, setSelectedAddons] = useState([]);
-  const [insuranceEligible, setInsuranceEligible] = useState("Yes");
-
-  const handleAutoFit = useCallback(() => {
-    const el = containerNodeRef.current;
-    if (!el) return;
-
-    const rect = el.getBoundingClientRect();
-    const containerWidth = rect.width || el.clientWidth || window.innerWidth;
-    const availableWidth = containerWidth - 16;
-
-    if (availableWidth > 0 && availableWidth < INVOICE_NATURAL_WIDTH) {
-      const calculatedScale = Math.max(0.2, parseFloat((availableWidth / INVOICE_NATURAL_WIDTH).toFixed(3)));
-      setZoom(calculatedScale);
-    } else {
-      setZoom(1);
-    }
-  }, []);
-
-  const setContainerRef = useCallback((node) => {
-    containerNodeRef.current = node;
-    if (node) {
-      handleAutoFit();
-      requestAnimationFrame(() => handleAutoFit());
-      setTimeout(() => handleAutoFit(), 60);
-      setTimeout(() => handleAutoFit(), 200);
-    }
-  }, [handleAutoFit]);
+  const [previewZoom, setPreviewZoom] = useState(0.85);
+  const [editOpen, setEditOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editAddonIds, setEditAddonIds] = useState([]);
+  const [emiOpen, setEmiOpen] = useState(false);
+  const [emiTenure, setEmiTenure] = useState("12");
+  const [emiBaseLoan, setEmiBaseLoan] = useState("");
 
   useEffect(() => {
-    window.addEventListener("resize", handleAutoFit, { passive: true });
-    return () => window.removeEventListener("resize", handleAutoFit);
-  }, [handleAutoFit]);
+    const updateZoom = () => {
+      const w = window.innerWidth;
+      if (w < 480) setPreviewZoom(Math.max(0.4, (w - 32) / 794));
+      else if (w < 900) setPreviewZoom(Math.max(0.55, (w - 64) / 794));
+      else setPreviewZoom(0.92);
+    };
+    updateZoom();
+    window.addEventListener("resize", updateZoom);
+    return () => window.removeEventListener("resize", updateZoom);
+  }, []);
 
   const {
     data: invoice,
-    isLoading: loadingInvoice,
-    refetch: refetchInvoice,
+    isLoading,
+    isError,
+    error,
+    refetch,
   } = useQuery({
-    queryKey: ["invoice", invoiceId],
+    queryKey: ["invoice", id],
     queryFn: async () => {
-      if (!invoiceId || invoiceId === "undefined" || invoiceId === "null") return null;
-      const list = await Invoice.filter({ id: invoiceId });
-      return list[0] || null;
+      // Check in-memory list cache first -> 0 Postgres egress when navigating from list!
+      const cachedList = queryClient.getQueryData(["invoices", user?.id]);
+      const fromList = Array.isArray(cachedList) ? cachedList.find((r) => r.id === id) : null;
+      if (fromList && (fromList.vendor_address !== undefined || fromList.vendor_stamp_url !== undefined)) {
+        return fromList;
+      }
+      return Invoice.getFullById(id);
     },
-    enabled: !!invoiceId && invoiceId !== "undefined" && invoiceId !== "null",
-    staleTime: 5 * 60 * 1000,
-    refetchOnWindowFocus: false,
+    enabled: Boolean(id && user?.id),
+    staleTime: Infinity,
   });
 
-  useEffect(() => {
-    if (invoice) {
-      let initialList = [];
-      if (invoice.addons && Array.isArray(invoice.addons) && invoice.addons.length > 0) {
-        initialList = invoice.addons.map(a => a.id || a.name);
-      } else {
-        const hasAckoField = invoice.acko || invoice.has_acko || invoice.insurance_marked || invoice.product_price > 0;
-        if (hasAckoField) {
-          initialList.push("acko_mobile");
-        }
-      }
-      setSelectedAddons(initialList);
-      setInsuranceEligible(invoice.insurance_eligible !== undefined ? (invoice.insurance_eligible ? "Yes" : "No") : "Yes");
-    }
-  }, [invoice]);
-
-  const {
-    data: vendorFromDB,
-    isLoading: loadingVendor,
-    refetch: refetchVendor,
-  } = useQuery({
-    queryKey: ["vendor", invoice?.vendor_id],
+  const { data: vendor } = useQuery({
+    queryKey: ["vendor-profile", invoice?.vendor_id],
     queryFn: async () => {
-      if (!invoice?.vendor_id) {
-        const list = await VendorProfile.list(1);
-        return list[0] || null;
+      // Resolve vendor from cached list first -> 0 extra Postgres request!
+      const cachedVendors = queryClient.getQueryData(["vendor-profiles", user?.id]);
+      if (Array.isArray(cachedVendors)) {
+        const hit = cachedVendors.find((v) => v.id === invoice.vendor_id);
+        if (hit) return hit;
       }
-      const list = await VendorProfile.filter({ id: invoice.vendor_id });
-      return list[0] || null;
+      const list = await VendorProfile.list(500);
+      queryClient.setQueryData(["vendor-profiles", user?.id], list);
+      return list.find((v) => v.id === invoice.vendor_id) || null;
     },
-    enabled: !!invoice,
-    staleTime: 15 * 60 * 1000,
-    refetchOnWindowFocus: false,
+    enabled: Boolean(invoice?.vendor_id),
+    staleTime: Infinity,
   });
 
-  const isLoadingData = loadingInvoice || loadingVendor;
+  const updateMutation = useMutation({
+    mutationFn: (patch) => Invoice.update(id, patch),
+    onSuccess: (updatedRow) => {
+      patchInvoiceInCache(queryClient, updatedRow);
+      setEditOpen(false);
+      toast.success("Invoice add-ons updated.");
+    },
+    onError: (err) => toast.error(err?.message || "Failed to update add-ons."),
+  });
 
-  useEffect(() => {
-    let timer;
-    if (isLoadingData) {
-      timer = setTimeout(() => {
-        setLoadTimedOut(true);
-      }, 8000);
-    } else {
-      setLoadTimedOut(false);
-    }
-    return () => clearTimeout(timer);
-  }, [isLoadingData]);
+  const deleteMutation = useMutation({
+    mutationFn: () => Invoice.delete(id),
+    onSuccess: () => {
+      removeInvoicesFromCache(queryClient, [id]);
+      toast.success("Invoice deleted.");
+      navigate("/invoices", { replace: true });
+    },
+    onError: (err) => toast.error(err?.message || "Failed to delete invoice."),
+  });
 
-  useEffect(() => {
-    if (!loadingInvoice && !loadingVendor && invoice) {
-      requestAnimationFrame(() => handleAutoFit());
-      const timer = setTimeout(handleAutoFit, 100);
-      return () => clearTimeout(timer);
-    }
-  }, [loadingInvoice, loadingVendor, invoice, handleAutoFit]);
+  const resolvedAddons = invoice ? resolveInvoiceAddons(invoice) : { ids: [], insuranceEligible: false };
+  const productPrice = toNumber(invoice?.product_price || invoice?.grand_total, 0);
+  const ackoPlan = calculateAckoPlan(productPrice);
+  const activeAddons = compileAddonsFromIds(resolvedAddons.ids, productPrice);
+  const activeAddonsTotal = activeAddons.reduce((s, a) => s + toNumber(a.amount, 0), 0);
 
-  const isCdapCode = (val) => /^CDAP\d+$/i.test((val || "").trim());
-
-  const resolveVendorField = (invoiceVal, dbVal) => {
-    if (invoiceVal && !isCdapCode(invoiceVal)) return invoiceVal;
-    if (dbVal && !isCdapCode(dbVal)) return dbVal;
-    return "";
+  const openEditAddons = () => {
+    setEditAddonIds(resolvedAddons.ids);
+    setEditOpen(true);
   };
 
-  const vendor = {
-    ...(vendorFromDB || {}),
-    vendor_name: resolveVendorField(invoice?.vendor_name, vendorFromDB?.vendor_name),
-    address: resolveVendorField(invoice?.vendor_address, vendorFromDB?.vendor_address),
-    gstin: invoice?.vendor_gstin || vendorFromDB?.gstin || "",
-    stamp_url: invoice?.vendor_stamp_url || vendorFromDB?.stamp_url || "",
+  const openEmiModal = () => {
+    const t = Math.min(MAX_EMI_TENURE, Math.max(1, Math.round(toNumber(invoice?.tenure, 12))));
+    setEmiTenure(String(t));
+    // Always keep base loan clear (excl. add-ons) to prevent double-counting
+    const rawLoan = toNumber(invoice?.loan_amount, 0);
+    setEmiBaseLoan(rawLoan > 0 ? String(rawLoan) : String(Math.max(0, productPrice)));
+    setEmiOpen(true);
   };
 
-  const productCost = Number(invoice?.product_price || invoice?.product_cost || invoice?.mrp || invoice?.loan_amount) || 0;
-  const calculatedAcko = calculateAckoPlan(productCost);
-  const loanNumber = invoice?.delivery_order_number || "";
-  const tenureMonths = resolveTenure(invoice);
-
-  const resolvedLoanAmount = Number(
-    invoice?.net_loan_amount ||
-    invoice?.loan_amount ||
-    invoice?.net_amount ||
-    invoice?.principal_amount ||
-    invoice?.product_price ||
-    invoice?.grand_total
-  ) || 0;
-
-  const selectedAddonsList = selectedAddons.map(id => {
-    if (id === "acko_mobile" && calculatedAcko && insuranceEligible === "Yes") return calculatedAcko;
-    if (id !== "acko_mobile") return AVAILABLE_ADDONS.find(a => a.id === id || a.name === id);
-    return null;
-  }).filter(Boolean);
-
-  const totalAddonsAmount = selectedAddonsList.reduce((sum, item) => sum + (Number(item?.amount) || 0), 0);
-  const totalLoanWithAddons = resolvedLoanAmount + totalAddonsAmount;
-
-  const handleOpenEmiCalculator = () => {
-    setInputTenure(tenureMonths ? String(tenureMonths) : "");
-    setInputNetLoan(totalLoanWithAddons ? String(totalLoanWithAddons) : "");
-    setIsEmiModalOpen(true);
-  };
-
-  const handleTenureChange = (value) => {
-    setInputTenure(value);
-  };
-
-  const handleConfirmEmiCalc = () => {
-    const t = Number(inputTenure);
-    const netLoan = Number(inputNetLoan);
-    if (!t || t <= 0) {
-      toast.error("Please enter a valid tenure in months.");
-      return;
-    }
-    if (!netLoan || netLoan <= 0) {
-      toast.error("Please enter a valid net loan amount.");
-      return;
-    }
-
-    setIsEmiModalOpen(false);
-
-    const resolvedAddonsList = selectedAddons.map(id => {
-      if (id === "acko_mobile" && calculatedAcko && insuranceEligible === "Yes") return calculatedAcko;
-      if (id !== "acko_mobile") return AVAILABLE_ADDONS.find(a => a.id === id || a.name === id);
-      return null;
-    }).filter(Boolean);
-
-    const computedEmi = Math.ceil(netLoan / t);
-
+  const goToEmiCalculator = () => {
+    const tenureNum = Math.min(MAX_EMI_TENURE, Math.max(1, Math.round(toNumber(emiTenure, 12))));
     navigate("/emi-calculator", {
       state: {
-        loanNumber: loanNumber,
-        tenure: t,
-        loanAmount: resolvedLoanAmount,
-        productCost: productCost,
-        addonsAmount: totalAddonsAmount,
-        totalPrincipal: netLoan,
-        emi: computedEmi,
-        selectedAddons: insuranceEligible === "Yes" ? selectedAddons : selectedAddons.filter(id => id !== "acko_mobile"),
-        addons: resolvedAddonsList,
-        hasAcko: insuranceEligible === "Yes" && selectedAddons.includes("acko_mobile"),
-        doDate: invoice?.invoice_date || invoice?.created_date || "",
+        loanNo: invoice?.delivery_order_number || invoice?.invoice_number || "",
+        doDate: invoice?.invoice_date || "",
+        productCost: productPrice,
+        netLoanAmount: Math.max(0, toNumber(emiBaseLoan, 0)),
+        tenure: tenureNum,
+        addons: activeAddons,
+        hasAcko: activeAddons.some((a) => a.id === ACKO_ID),
+        ackoAmount: activeAddons.find((a) => a.id === ACKO_ID)?.amount || null,
       },
     });
   };
 
-  const toggleAddonSelection = (addonId) => {
-    setSelectedAddons(prev =>
-      prev.includes(addonId) ? prev.filter(id => id !== addonId) : [...prev, addonId]
-    );
-  };
+  const renderCanvas = async () => {
+    const src = templateRef.current;
+    if (!src) throw new Error("Invoice template is not ready.");
 
-  const updateAddonsMutation = useMutation({
-    mutationFn: async (updatedAddonsList) => {
-      return Invoice.update(invoiceId, {
-        addons: updatedAddonsList,
-        insurance_eligible: insuranceEligible === "Yes"
-      });
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["invoice", invoiceId] });
-      queryClient.invalidateQueries({ queryKey: ["invoices"] });
-      toast.success("Add-ons & Insurance Eligibility updated successfully!");
-      setIsEditDialogOpen(false);
-    },
-    onError: (err) => {
-      toast.error("Failed to update add-ons: " + err.message);
-    },
-  });
+    if (document.fonts?.ready) {
+      try {
+        await document.fonts.ready;
+      } catch {
+        // continue with fallback metrics
+      }
+    }
 
-  const handleSaveAddons = () => {
-    const finalAddonsList = selectedAddons.map(id => {
-      if (id === "acko_mobile" && calculatedAcko && insuranceEligible === "Yes") return calculatedAcko;
-      if (id !== "acko_mobile") return AVAILABLE_ADDONS.find(a => a.id === id || a.name === id);
-      return null;
-    }).filter(Boolean);
+    // Clone into a fresh, unscaled 794px offscreen stage so html2canvas NEVER inherits
+    // the preview wrapper's CSS transform: scale(...) (which caused squished/overlapping text).
+    const host = document.createElement("div");
+    host.style.position = "fixed";
+    host.style.left = "-12000px";
+    host.style.top = "0px";
+    host.style.width = "794px";
+    host.style.background = "#ffffff";
+    host.style.zIndex = "-1";
+    host.style.pointerEvents = "none";
+    host.style.transform = "none";
 
-    updateAddonsMutation.mutate(finalAddonsList);
-  };
-
-  const captureFullInvoice = async (options = {}) => {
-    const el = invoiceRef.current;
-    if (!el) return null;
-
-    const prevZoom = el.style.zoom;
-    const prevTransform = el.style.transform;
-
-    el.style.zoom = "1";
-    el.style.transform = "none";
+    const clone = src.cloneNode(true);
+    clone.style.transform = "none";
+    clone.style.width = "794px";
+    clone.style.maxWidth = "794px";
+    clone.style.margin = "0";
+    clone.style.boxSizing = "border-box";
+    // Compensate html2canvas 1.4.1 inline-block pill baseline offset so exported badges center cleanly
+    clone.querySelectorAll("[data-export-pill]").forEach((el) => {
+      el.style.paddingTop = "1px";
+      el.style.paddingBottom = "7px";
+      el.style.lineHeight = "1.1";
+    });
+    host.appendChild(clone);
+    document.body.appendChild(host);
 
     try {
-      const canvas = await html2canvas(el, {
+      const imgs = Array.from(clone.querySelectorAll("img"));
+      await Promise.all(
+        imgs.map((img) =>
+          img.complete
+            ? Promise.resolve()
+            : new Promise((resolve) => {
+                img.addEventListener("load", resolve, { once: true });
+                img.addEventListener("error", resolve, { once: true });
+                setTimeout(resolve, 3500);
+              })
+        )
+      );
+
+      // Give browser one layout tick at exact 794px
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      return await html2canvas(clone, {
         scale: 2,
         useCORS: true,
-        allowTaint: true,
+        allowTaint: false,
+        backgroundColor: "#ffffff",
+        width: 794,
+        windowWidth: 1024,
         scrollX: 0,
         scrollY: 0,
-        width: INVOICE_NATURAL_WIDTH,
-        height: el.scrollHeight,
-        windowWidth: INVOICE_NATURAL_WIDTH,
-        ...options,
+        logging: false,
       });
-      return canvas;
     } finally {
-      el.style.zoom = prevZoom;
-      el.style.transform = prevTransform;
+      document.body.removeChild(host);
     }
   };
 
-  const handlePrint = () => {
-    try {
-      window.print();
-    } catch (err) {
-      console.error("Print failed:", err);
-      toast.error("Unable to trigger print");
-    }
-  };
+  const safeBaseName = sanitizeFileName(invoice?.invoice_number || "invoice", "invoice");
 
-  const handleDownloadPDF = async () => {
-    if (!invoiceRef.current) return;
-    setIsCapturing(true);
+  const handleDownloadPdf = async () => {
+    setExporting("pdf");
     try {
-      const canvas = await captureFullInvoice();
-      if (!canvas) return;
+      const canvas = await renderCanvas();
       const imgData = canvas.toDataURL("image/png");
-      const pdf = new jspdf("p", "mm", "a4");
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-      pdf.addImage(imgData, "PNG", 0, 0, pdfWidth, pdfHeight);
-      const fileName = `${invoice?.invoice_number || "invoice"}.pdf`;
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+      const pageW = pdf.internal.pageSize.getWidth();
+      const pageH = pdf.internal.pageSize.getHeight();
+      const imgH = (canvas.height * pageW) / canvas.width;
 
-      if (Capacitor.isNativePlatform()) {
-        const pdfBase64 = pdf.output("datauristring").split(",")[1];
-        await saveToDownloadsFolder(fileName, pdfBase64);
-      } else {
-        pdf.save(fileName);
-        toast.success("PDF downloaded");
+      let heightLeft = imgH;
+      let position = 0;
+      pdf.addImage(imgData, "PNG", 0, position, pageW, imgH);
+      heightLeft -= pageH;
+
+      // Multi-page loop prevents silent bottom truncation for tall invoices
+      while (heightLeft > 1) {
+        position = heightLeft - imgH;
+        pdf.addPage();
+        pdf.addImage(imgData, "PNG", 0, position, pageW, imgH);
+        heightLeft -= pageH;
       }
+
+      const blob = pdf.output("blob");
+      const res = await exportFile({
+        blob,
+        fileName: `${safeBaseName}.pdf`,
+        mimeType: "application/pdf",
+        title: `Invoice ${invoice?.invoice_number}`,
+      });
+      toast.success(res.mode === "native-share" ? "PDF ready to share or save." : "PDF downloaded.");
     } catch (err) {
-      toast.error("Failed to save PDF: " + err.message, { duration: 10000 });
+      console.error("PDF export error:", err);
+      toast.error(err?.message || "Could not export PDF. Check stamp image CORS headers.");
     } finally {
-      setIsCapturing(false);
+      setExporting("");
     }
   };
 
-  const handleDownloadJPG = async () => {
-    if (!invoiceRef.current) return;
-    setIsCapturing(true);
+  const handleDownloadJpg = async () => {
+    setExporting("jpg");
     try {
-      const canvas = await captureFullInvoice({ backgroundColor: "#ffffff" });
-      if (!canvas) return;
-      const fileName = `${invoice?.invoice_number || "invoice"}.jpg`;
-      const base64Data = canvas.toDataURL("image/jpeg", 0.95).split(",")[1];
-
-      if (Capacitor.isNativePlatform()) {
-        await saveToDownloadsFolder(fileName, base64Data);
-      } else {
-        const link = document.createElement("a");
-        link.download = fileName;
-        link.href = `data:image/jpeg;base64,${base64Data}`;
-        link.click();
-        toast.success("JPG downloaded");
-      }
+      const canvas = await renderCanvas();
+      const blob = await new Promise((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Image generation failed."))), "image/jpeg", 0.95)
+      );
+      await exportFile({
+        blob,
+        fileName: `${safeBaseName}.jpg`,
+        mimeType: "image/jpeg",
+        title: `Invoice ${invoice?.invoice_number}`,
+      });
+      toast.success("JPG exported.");
     } catch (err) {
-      toast.error("Failed to save JPG: " + err.message, { duration: 10000 });
+      toast.error(err?.message || "Could not export JPG.");
     } finally {
-      setIsCapturing(false);
+      setExporting("");
     }
   };
 
-  const handleNativeShare = async () => {
-    if (!invoiceRef.current) return;
-    setIsCapturing(true);
-    const toastId = toast.loading("Preparing invoice for sharing...");
+  const handleShare = async () => {
+    setExporting("share");
     try {
-      const canvas = await captureFullInvoice({ backgroundColor: "#ffffff" });
-      if (!canvas) return;
-      const base64Data = canvas.toDataURL("image/jpeg", 0.95);
-      const fileName = `Invoice_${invoice?.invoice_number || "share"}.jpg`;
-
-      if (Capacitor.isNativePlatform()) {
-        const savedFile = await Filesystem.writeFile({
-          path: fileName,
-          data: base64Data.split(",")[1],
-          directory: Directory.Cache,
-        });
-        await Share.share({
-          title: `Invoice #${invoice?.invoice_number || ""}`,
-          text: `Invoice #${invoice?.invoice_number} from ${vendor?.vendor_name || 'Store'}`,
-          url: savedFile.uri,
-          dialogTitle: "Share Invoice",
-        });
-      } else if (navigator.canShare && navigator.share) {
-        const blob = await (await fetch(base64Data)).blob();
-        const file = new File([blob], fileName, { type: "image/jpeg" });
-
-        if (navigator.canShare({ files: [file] })) {
-          await navigator.share({
-            title: `Invoice #${invoice?.invoice_number || ""}`,
-            text: `Invoice #${invoice?.invoice_number} total ₹${invoice?.grand_total}`,
-            files: [file],
-          });
-        } else {
-          const link = document.createElement("a");
-          link.download = fileName;
-          link.href = base64Data;
-          link.click();
-        }
-      } else {
-        const link = document.createElement("a");
-        link.download = fileName;
-        link.href = base64Data;
-        link.click();
-      }
-      toast.dismiss(toastId);
-      toast.success("Invoice shared successfully!");
+      const canvas = await renderCanvas();
+      const blob = await new Promise((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Share image failed."))), "image/jpeg", 0.92)
+      );
+      const res = await exportFile({
+        blob,
+        fileName: `${safeBaseName}.jpg`,
+        mimeType: "image/jpeg",
+        title: `Invoice ${invoice?.invoice_number}`,
+        preferShare: true,
+      });
+      if (res.mode === "download") toast.info("Direct sharing unavailable; image downloaded instead.");
+      else toast.success("Invoice shared.");
     } catch (err) {
-      toast.dismiss(toastId);
-      if (err.name !== "AbortError") {
-        toast.error("Sharing failed: " + err.message);
+      if (!isShareCancelled(err)) {
+        toast.error(err?.message || "Could not share invoice.");
       }
     } finally {
-      setIsCapturing(false);
+      setExporting("");
     }
   };
 
-  const deleteMutation = useMutation({
-    mutationFn: () => Invoice.delete(invoiceId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["invoices"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard-invoices"] });
-      toast.success("Invoice deleted");
-      navigate("/invoices");
-    },
-  });
-
-  const changeZoom = (delta) =>
-    setZoom((z) => parseFloat(Math.min(2, Math.max(0.2, z + delta)).toFixed(2)));
-
-  if (isLoadingData) {
+  if (isLoading) return <LoadingScreen label="Loading invoice..." />;
+  if (isError) {
     return (
-      <div className="flex flex-col items-center justify-center py-16 space-y-3">
-        {loadTimedOut ? (
-          <div className="text-center space-y-2.5 bg-destructive/10 border border-destructive/20 p-4 rounded-lg max-w-sm">
-            <div className="flex items-center justify-center gap-1.5 text-destructive font-semibold text-xs">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>Loading took longer than expected.</span>
-            </div>
-            <p className="text-[10px] text-muted-foreground">
-              The database query or network timed out. Click below to retry or return to the ledger.
-            </p>
-            <div className="flex items-center justify-center gap-2 pt-1">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setLoadTimedOut(false);
-                  refetchInvoice();
-                  refetchVendor();
-                }}
-                className="h-7 text-xs border-destructive text-destructive hover:bg-destructive hover:text-white"
-              >
-                Retry
-              </Button>
-              <Link to="/invoices">
-                <Button size="sm" variant="secondary" className="h-7 text-xs">
-                  Back to Invoices
-                </Button>
-              </Link>
-            </div>
-          </div>
-        ) : (
-          <>
-            <Loader2 className="w-5 h-5 animate-spin text-primary" />
-            <p className="text-xs text-muted-foreground">Loading invoice details...</p>
-          </>
-        )}
+      <div className="min-h-dvh flex items-center justify-center bg-background p-4">
+        <ErrorState title="Failed to load invoice" message={error?.message} onRetry={() => refetch()} />
       </div>
     );
   }
-
   if (!invoice) {
     return (
-      <div className="text-center py-8">
-        <p className="text-xs text-muted-foreground">Invoice not found</p>
-        <Link to="/invoices">
-          <Button variant="outline" size="sm" className="mt-2 h-8 text-xs">
-            Back to Invoices
-          </Button>
-        </Link>
+      <div className="min-h-dvh flex items-center justify-center bg-background p-4">
+        <ErrorState
+          title="Invoice not found"
+          message="It may have been deleted or you may not have permission to view it."
+          onRetry={() => navigate("/invoices")}
+        />
       </div>
     );
   }
 
   return (
-    <div
-      className="flex flex-col gap-2.5 max-w-5xl mx-auto"
-      style={{ minHeight: "calc(100dvh - 2rem)" }}
-    >
-      {/* Top Toolbar */}
-      <div className="no-print flex items-center justify-between flex-wrap gap-2 border-b border-border/60 pb-2">
-        <div className="flex items-center gap-2">
-          <Link to="/invoices">
-            <Button variant="ghost" size="sm" className="h-8 px-2 text-xs gap-1.5 rounded-lg">
-              <ArrowLeft className="w-4 h-4" />
-              <span>Back</span>
-            </Button>
-          </Link>
-          <span className="font-bold text-sm text-foreground font-mono truncate max-w-[140px] sm:max-w-none">
-            {invoice.invoice_number || "Invoice"}
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {/* Zoom Controller */}
-          <div className="flex items-center border border-border bg-card rounded-lg px-1.5 py-0.5 h-8 shadow-xs">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 rounded"
-              onClick={() => changeZoom(-0.1)}
-              title="Zoom out"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </Button>
-            <span className="text-xs font-mono font-medium w-10 text-center select-none text-foreground">
-              {Math.round(zoom * 100)}%
-            </span>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 rounded"
-              onClick={() => changeZoom(0.1)}
-              title="Zoom in"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 rounded border-l border-border/60 ml-1 pl-1"
-              title="Auto-fit screen"
-              onClick={handleAutoFit}
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-            </Button>
-          </div>
-
-          {/* Stamp Scale */}
-          <div className="flex items-center border border-border bg-card rounded-lg px-1.5 py-0.5 h-8 shadow-xs">
-            <Stamp className="w-3.5 h-3.5 text-muted-foreground mr-1" />
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 rounded"
-              onClick={() =>
-                setStampScale((s) => Math.max(0.3, parseFloat((s - 0.1).toFixed(1))))
-              }
-              title="Shrink stamp"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </Button>
-            <span className="text-xs font-mono font-medium w-10 text-center select-none text-foreground">
-              {Math.round(stampScale * 100)}%
-            </span>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 rounded"
-              onClick={() =>
-                setStampScale((s) => Math.min(3, parseFloat((s + 0.1).toFixed(1))))
-              }
-              title="Enlarge stamp"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </Button>
-          </div>
-
-          {/* Open EMI Calculator Button */}
-          <Button
-            variant="default"
-            size="sm"
-            onClick={handleOpenEmiCalculator}
-            className="h-8 px-2.5 text-xs gap-1.5 font-semibold rounded-lg shadow-xs bg-[#004C8F] text-white hover:bg-[#003B70]"
-          >
-            <Calculator className="w-3.5 h-3.5" />
-            <span>Generate EMI</span>
-          </Button>
-
-          {/* Edit Add-ons Button */}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setIsEditDialogOpen(true)}
-            className="h-8 px-2.5 text-xs gap-1.5 font-medium rounded-lg shadow-none"
-          >
-            <Edit3 className="w-3.5 h-3.5" />
-            <span>Edit Add-ons</span>
-          </Button>
-
-          {/* Print Button */}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handlePrint}
-            className="h-8 px-2.5 text-xs gap-1.5 font-medium rounded-lg shadow-none"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print</span>
-          </Button>
-
-          {/* Action Buttons */}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleDownloadPDF}
-            disabled={isCapturing}
-            className="h-8 px-2.5 text-xs gap-1.5 font-medium rounded-lg shadow-none"
-          >
-            {isCapturing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-            <span>PDF</span>
-          </Button>
-
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleDownloadJPG}
-            disabled={isCapturing}
-            className="h-8 px-2.5 text-xs gap-1.5 font-medium rounded-lg shadow-none"
-          >
-            {isCapturing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-            <span>JPG</span>
-          </Button>
-
-          <Button
-            size="sm"
-            onClick={handleNativeShare}
-            disabled={isCapturing}
-            className="h-8 px-3 text-xs gap-1.5 font-semibold rounded-lg shadow-none bg-[#004C8F] text-white hover:bg-[#003B70]"
-          >
-            {isCapturing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Share2 className="w-3.5 h-3.5 stroke-[2.2]" />}
-            <span>Share</span>
-          </Button>
-
-          {/* Delete Dialog */}
-          <AlertDialog>
-            <AlertDialogTrigger asChild>
-              <Button
-                variant="destructive"
-                size="sm"
-                className="h-8 px-2.5 text-xs gap-1 font-medium rounded-lg shadow-none"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
+    <div className="min-h-dvh flex flex-col bg-transparent text-foreground">
+      {/* Floating Glass Action Bar */}
+      <header className="sticky top-0 z-30 px-3 sm:px-6 pt-3 pt-safe">
+        <div className="mx-auto max-w-6xl rounded-2xl surface-glass overflow-hidden shadow-card">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 sm:px-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Button variant="outline" size="icon-sm" aria-label="Back to invoices" onClick={() => navigate("/invoices")}>
+                <ArrowLeft className="h-4 w-4" />
               </Button>
-            </AlertDialogTrigger>
-            <AlertDialogContent className="max-w-xs p-4 gap-3">
-              <AlertDialogHeader className="space-y-1">
-                <AlertDialogTitle className="text-sm font-bold">Delete invoice?</AlertDialogTitle>
-                <AlertDialogDescription className="text-xs">
-                  Invoice <strong className="text-foreground">{invoice?.invoice_number}</strong> will be deleted permanently.
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter className="gap-1.5 pt-1">
-                <AlertDialogCancel className="h-8 text-xs px-3">Cancel</AlertDialogCancel>
-                <AlertDialogAction
-                  onClick={() => deleteMutation.mutate()}
-                  className="h-8 text-xs px-3.5 bg-destructive hover:bg-destructive/90"
-                >
-                  Delete
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-        </div>
-      </div>
-
-      {/* EMI & Tenure Prompt Modal */}
-      <Dialog open={isEmiModalOpen} onOpenChange={setIsEmiModalOpen}>
-        <DialogContent className="max-w-sm p-4 space-y-3">
-          <DialogHeader className="space-y-1">
-            <DialogTitle className="text-sm font-bold flex items-center gap-1.5">
-              <Calculator className="w-4 h-4 text-[#004C8F]" />
-              Tenure &amp; Net Loan Amount
-            </DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 py-1 text-xs">
-            <p className="text-muted-foreground text-[11px]">
-              Review or adjust tenure and total net loan amount before generating schedule.
-            </p>
-            <div className="space-y-1">
-              <label className="font-semibold text-foreground">Tenure (Months)</label>
-              <input
-                type="number"
-                min="1"
-                max="60"
-                value={inputTenure}
-                onChange={(e) => handleTenureChange(e.target.value)}
-                placeholder="e.g. 12"
-                className="w-full px-2.5 py-1.5 bg-background border border-border rounded font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-              />
+              <div className="min-w-0">
+                <div className="font-mono text-sm font-extrabold text-foreground truncate">{invoice.invoice_number}</div>
+                <div className="text-[11px] text-muted-foreground truncate">{invoice.customer_name}</div>
+              </div>
             </div>
-            <div className="space-y-1">
-              <label className="font-semibold text-foreground">Net Loan Amount (₹)</label>
-              <input
-                type="number"
-                min="0"
-                step="100"
-                value={inputNetLoan}
-                onChange={(e) => setInputNetLoan(e.target.value)}
-                placeholder="e.g. 45000"
-                className="w-full px-2.5 py-1.5 bg-background border border-border rounded font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-              />
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button size="xs" variant="outline" onClick={openEditAddons}>
+                <ShieldPlus className="h-3.5 w-3.5" /> Add-ons ({activeAddons.length})
+              </Button>
+              <Button size="xs" variant="outline" onClick={openEmiModal}>
+                <Calculator className="h-3.5 w-3.5" /> EMI Sheet
+              </Button>
+              <Button size="xs" variant="outline" onClick={handleDownloadJpg} disabled={Boolean(exporting)}>
+                {exporting === "jpg" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ImageIcon className="h-3.5 w-3.5" />} JPG
+              </Button>
+              <Button size="xs" variant="default" onClick={handleDownloadPdf} disabled={Boolean(exporting)}>
+                {exporting === "pdf" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} PDF
+              </Button>
+              <Button size="xs" variant="outline" onClick={handleShare} disabled={Boolean(exporting)}>
+                {exporting === "share" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
+              </Button>
+              <Button size="xs" variant="outline" onClick={() => window.print()} aria-label="Print invoice">
+                <Printer className="h-3.5 w-3.5" />
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setConfirmDelete(true)} aria-label="Delete invoice">
+                <Trash2 className="h-3.5 w-3.5 text-destructive" />
+              </Button>
             </div>
           </div>
-          <DialogFooter className="gap-2 pt-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setIsEmiModalOpen(false)}
-              className="h-8 text-xs px-3"
-            >
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              onClick={handleConfirmEmiCalc}
-              className="h-8 text-xs px-4 bg-[#004C8F] text-white hover:bg-[#003B70]"
-            >
-              Open Calculator
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+
+          {/* Zoom & Stamp Scale Strip */}
+          <div className="border-t border-border/60 bg-muted/40 px-4 py-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold">Stamp Scale:</span>
+                <input
+                  type="range"
+                  min="0.6"
+                  max="2.2"
+                  step="0.1"
+                  value={stampScale}
+                  onChange={(e) => setStampScale(Number(e.target.value))}
+                  className="w-24 accent-primary"
+                  aria-label="Stamp scale"
+                />
+                <span className="font-mono font-bold text-foreground">{stampScale.toFixed(1)}×</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button size="icon-xs" variant="ghost" aria-label="Zoom out" onClick={() => setPreviewZoom((z) => Math.max(0.35, Number((z - 0.1).toFixed(2))))}>
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </Button>
+                <span className="font-mono font-bold text-foreground w-11 text-center">{Math.round(previewZoom * 100)}%</span>
+                <Button size="icon-xs" variant="ghost" aria-label="Zoom in" onClick={() => setPreviewZoom((z) => Math.min(1.3, Number((z + 0.1).toFixed(2))))}>
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* Preview Canvas */}
+      <main className="relative flex-1 overflow-auto p-4 sm:p-8 flex justify-center pb-safe dot-grid">
+        <div
+          className="origin-top shadow-elevated rounded-xl overflow-hidden bg-white ring-1 ring-border/50"
+          style={{
+            width: `${794 * previewZoom}px`,
+            minHeight: `${1050 * previewZoom}px`,
+          }}
+        >
+          <div
+            style={{
+              transform: `scale(${previewZoom})`,
+              transformOrigin: "top left",
+              width: "794px",
+            }}
+          >
+            <InvoiceTemplate ref={templateRef} invoice={invoice} vendor={vendor} stampScale={stampScale} />
+          </div>
+        </div>
+      </main>
 
       {/* Edit Add-ons Dialog */}
-      <Dialog open={isEditDialogOpen} onOpenChange={setIsEditDialogOpen}>
-        <DialogContent className="max-w-md p-4">
+      <Dialog open={editOpen} onOpenChange={setEditOpen}>
+        <DialogContent>
           <DialogHeader>
-            <DialogTitle className="text-sm font-bold">Edit Add-ons & Insurance</DialogTitle>
+            <DialogTitle>Edit Add-ons — {invoice.invoice_number}</DialogTitle>
+            <DialogDescription>Changes save immediately to this invoice with explicit insurance status.</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3 py-2">
-            <p className="text-[11px] text-muted-foreground">
-              Select or deselect add-ons for invoice <span className="font-mono font-bold text-foreground">{invoice?.invoice_number}</span>:
-            </p>
-            <div className="space-y-2">
-              <div className="p-2.5 rounded-md border border-border/80 bg-background flex items-center justify-between text-xs">
-                <span className="font-semibold text-foreground">Insurance Eligible</span>
-                <div className="flex bg-muted/60 p-0.5 rounded-md border border-border">
-                  <button
-                    type="button"
-                    onClick={() => setInsuranceEligible("Yes")}
-                    className={`px-3 py-1 text-[11px] font-bold rounded transition-colors ${
-                      insuranceEligible === "Yes" ? 'bg-[#004C8F] text-white shadow-xs' : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    Yes
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setInsuranceEligible("No")}
-                    className={`px-3 py-1 text-[11px] font-bold rounded transition-colors ${
-                      insuranceEligible === "No" ? 'bg-destructive text-white shadow-xs' : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    No
-                  </button>
-                </div>
+          <div className="space-y-2 py-2">
+            <label className={`flex items-center justify-between rounded-xl border p-3 cursor-pointer ${editAddonIds.includes(ACKO_ID) ? "border-primary bg-primary/5" : "border-border"} ${!ackoPlan ? "opacity-60 cursor-not-allowed" : ""}`}>
+              <div className="flex items-center gap-2.5">
+                <input
+                  type="checkbox"
+                  disabled={!ackoPlan}
+                  checked={Boolean(ackoPlan && editAddonIds.includes(ACKO_ID))}
+                  onChange={() =>
+                    setEditAddonIds((prev) => prev.includes(ACKO_ID) ? prev.filter((x) => x !== ACKO_ID) : [...prev, ACKO_ID])
+                  }
+                  className="h-4 w-4 rounded accent-primary"
+                />
+                <span className="text-xs font-bold">ACKO ADLD Mobile Insurance</span>
               </div>
+              <span className="font-mono text-xs font-bold text-primary">{ackoPlan ? formatINR(ackoPlan.amount) : "N/A"}</span>
+            </label>
 
-              <div
-                onClick={() => calculatedAcko && insuranceEligible === "Yes" && toggleAddonSelection("acko_mobile")}
-                className={`p-2.5 rounded-md border flex items-center justify-between text-xs cursor-pointer transition-all ${
-                  insuranceEligible === "No"
-                    ? 'opacity-50 bg-muted/20 border-border/40 cursor-not-allowed'
-                    : selectedAddons.includes("acko_mobile")
-                    ? 'bg-primary/10 border-primary/50 text-foreground font-medium'
-                    : 'bg-background border-border/80 text-muted-foreground hover:border-border'
-                }`}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <input
-                    type="checkbox"
-                    checked={insuranceEligible === "Yes" && selectedAddons.includes("acko_mobile")}
-                    onChange={() => {}}
-                    disabled={!calculatedAcko || insuranceEligible === "No"}
-                    className="rounded border-border accent-primary cursor-pointer"
-                  />
-                  <div className="truncate">
-                    <p className="font-semibold text-xs truncate">ACKO ADLD MOBILE INSURANCE</p>
-                    <p className="text-[10px] text-muted-foreground">
-                      {insuranceEligible === "No" ? 'Disabled (Insurance Eligible: No)' : calculatedAcko ? 'Auto bracket amount' : 'Out of range'}
-                    </p>
+            {AVAILABLE_ADDONS.map((addon) => {
+              const checked = editAddonIds.includes(addon.id);
+              return (
+                <label key={addon.id} className={`flex items-center justify-between rounded-xl border p-3 cursor-pointer ${checked ? "border-primary bg-primary/5" : "border-border"}`}>
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setEditAddonIds((prev) => prev.includes(addon.id) ? prev.filter((x) => x !== addon.id) : [...prev, addon.id])
+                      }
+                      className="h-4 w-4 rounded accent-primary"
+                    />
+                    <span className="text-xs font-bold">{addon.name}</span>
                   </div>
-                </div>
-                <span className="font-bold text-xs shrink-0">
-                  {insuranceEligible === "Yes" && calculatedAcko ? `₹${calculatedAcko.amount.toLocaleString("en-IN")}` : '—'}
-                </span>
-              </div>
-
-              {AVAILABLE_ADDONS.map(addon => {
-                const isChecked = selectedAddons.includes(addon.id) || selectedAddons.includes(addon.name);
-                return (
-                  <div
-                    key={addon.id}
-                    onClick={() => toggleAddonSelection(addon.id)}
-                    className={`p-2.5 rounded-md border flex items-center justify-between text-xs cursor-pointer transition-all ${
-                      isChecked
-                        ? 'bg-primary/10 border-primary/50 text-foreground font-medium'
-                        : 'bg-background border-border/80 text-muted-foreground hover:border-border'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        onChange={() => {}}
-                        className="rounded border-border accent-primary cursor-pointer"
-                      />
-                      <span className="truncate text-xs">{addon.name}</span>
-                    </div>
-                    <span className="font-semibold text-xs shrink-0">₹{addon.amount.toLocaleString("en-IN")}</span>
-                  </div>
-                );
-              })}
-            </div>
+                  <span className="font-mono text-xs font-bold text-primary">{formatINR(addon.amount)}</span>
+                </label>
+              );
+            })}
           </div>
-          <DialogFooter className="gap-2 pt-2">
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditOpen(false)}>Cancel</Button>
             <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setIsEditDialogOpen(false)}
-              className="h-8 text-xs px-3"
+              disabled={updateMutation.isPending}
+              onClick={() => {
+                const compiled = compileAddonsFromIds(editAddonIds, productPrice);
+                updateMutation.mutate({
+                  addons: compiled,
+                  insurance_eligible: compiled.some((a) => a.id === ACKO_ID),
+                });
+              }}
             >
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              onClick={handleSaveAddons}
-              disabled={updateAddonsMutation.isPending}
-              className="h-8 text-xs px-4"
-            >
-              {updateAddonsMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
-              Save Changes
+              {updateMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
+              Save Add-ons
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Viewport Frame with printable container ID */}
-      <div
-        ref={setContainerRef}
-        className="flex-1 w-full flex justify-center items-start overflow-x-hidden overflow-y-auto rounded-xl bg-muted/20 border border-border/60 py-3 px-1 print:p-0 print:m-0 print:border-none print:bg-transparent"
-      >
-        <div
-          id="printable-invoice-container"
-          ref={invoiceRef}
-          style={{
-            zoom: zoom,
-            transform: typeof CSS !== "undefined" && CSS.supports && CSS.supports("zoom: 1") ? undefined : `scale(${zoom})`,
-            transformOrigin: "top center",
-          }}
-          className="shadow-sm rounded overflow-hidden print:overflow-visible print:shadow-none print:rounded-none"
-        >
-          <InvoiceTemplate invoice={invoice} vendor={vendor} stampScale={stampScale} />
-        </div>
-      </div>
+      {/* Open in EMI Calculator Dialog (no double counting!) */}
+      <Dialog open={emiOpen} onOpenChange={setEmiOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Generate EMI Schedule</DialogTitle>
+            <DialogDescription>
+              Enter the <strong>base loan amount excluding add-ons</strong>. Selected add-ons ({formatINR(activeAddonsTotal)}) will be added once in the calculator.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="modal-base-loan">Base Loan Amount (excl. Add-ons)</Label>
+              <Input
+                id="modal-base-loan"
+                type="number"
+                min="0"
+                step="0.01"
+                value={emiBaseLoan}
+                onChange={(e) => setEmiBaseLoan(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="modal-tenure">Tenure (1–{MAX_EMI_TENURE} Months)</Label>
+              <Input
+                id="modal-tenure"
+                type="number"
+                min="1"
+                max={MAX_EMI_TENURE}
+                step="1"
+                value={emiTenure}
+                onChange={(e) => setEmiTenure(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+            <div className="rounded-xl bg-muted/60 p-3 text-xs space-y-1 font-mono">
+              <div className="flex justify-between"><span className="font-sans text-muted-foreground">Base Loan</span><span>{formatINR(toNumber(emiBaseLoan))}</span></div>
+              <div className="flex justify-between"><span className="font-sans text-muted-foreground">Add-ons ({activeAddons.length})</span><span>{formatINR(activeAddonsTotal)}</span></div>
+              <div className="flex justify-between border-t border-border pt-1 font-bold"><span className="font-sans">Total EMI Principal</span><span className="text-primary">{formatINR(toNumber(emiBaseLoan) + activeAddonsTotal)}</span></div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEmiOpen(false)}>Cancel</Button>
+            <Button onClick={goToEmiCalculator}>Open EMI Calculator</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Confirmation */}
+      <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete {invoice.invoice_number}?</DialogTitle>
+            <DialogDescription>This permanently removes the invoice from your account.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmDelete(false)}>Cancel</Button>
+            <Button variant="destructive" disabled={deleteMutation.isPending} onClick={() => deleteMutation.mutate()}>
+              {deleteMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
+              Delete Invoice
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

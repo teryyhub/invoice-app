@@ -1,736 +1,823 @@
 // src/pages/GenerateInvoice.jsx
-import React, { useState } from "react";
+// Redesigned 2-column Create Invoice workspace with exact GST-inclusive math,
+// explicit insurance_eligible persistence, year-aware numbering, and duplicate IMEI detection.
+import { useState, useMemo, useRef } from "react";
+import { useNavigate, Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Invoice } from "@/api/invoices";
+import {
+  Upload,
+  FileCheck2,
+  AlertTriangle,
+  Store,
+  Loader2,
+  RotateCcw,
+  Receipt,
+  ShieldCheck,
+  ArrowRight,
+  FileText,
+  ChevronDown,
+  ChevronUp,
+} from "lucide-react";
+import { Invoice, patchInvoiceInCache } from "@/api/invoices";
 import { VendorProfile } from "@/api/vendorProfiles";
 import { uploadFile } from "@/api/storage";
 import { extractDataFromFile } from "@/api/extractor";
 import { useAuth } from "@/lib/AuthContext";
-import { Card, CardContent } from "@/components/ui/card";
+import {
+  ACKO_ID,
+  AVAILABLE_ADDONS,
+  calculateAckoPlan,
+  compileAddonsFromIds,
+} from "@/lib/addons";
+import { formatINR2, splitGstInclusive, toNumber } from "@/lib/domain/gst";
+import { parseDeliveryDate, todayISO } from "@/lib/domain/dates";
+import {
+  getNextInvoiceNumber,
+  getVendorAddress,
+  getVendorCode,
+  getVendorGstin,
+  getVendorName,
+  normalizeMobile,
+  parseSchemeCode,
+} from "@/lib/domain/vendor";
+import { MAX_EMI_TENURE } from "@/lib/domain/emi";
+import { PageHeader, SectionCard } from "@/components/shared/PagePrimitives";
 import { Button } from "@/components/ui/button";
-import { Upload, FileText, Loader2, CheckCircle2, AlertCircle, ArrowRight } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { useNavigate, Link } from "react-router-dom";
-import { format, parse } from "date-fns";
 
-function getNextInvoiceNumber(invoices, invoiceDateStr) {
-  const dateObj = invoiceDateStr ? new Date(invoiceDateStr) : new Date();
-  const monthShort = format(dateObj, "MMM");
-  const monthInvoices = invoices.filter(inv =>
-    inv.invoice_number?.toLowerCase().startsWith(monthShort.toLowerCase())
-  );
-  const maxNum = monthInvoices.reduce((max, inv) => {
-    const parts = inv.invoice_number.split(" ");
-    const num = parseInt(parts[1], 10);
-    return isNaN(num) ? max : Math.max(max, num);
-  }, 0);
-  return `${monthShort} ${String(maxNum + 1).padStart(3, "0")}`;
-}
-
-function parseDeliveryDate(rawDate) {
-  if (!rawDate) return format(new Date(), "yyyy-MM-dd");
-  const formats = ["dd-MM-yyyy", "dd/MM/yyyy", "yyyy-MM-dd", "dd-MMM-yyyy", "MM/dd/yyyy"];
-  for (const fmt of formats) {
-    try {
-      const d = parse(rawDate.trim(), fmt, new Date());
-      if (!isNaN(d)) return format(d, "yyyy-MM-dd");
-    } catch {}
-  }
-  const d = new Date(rawDate);
-  if (!isNaN(d)) return format(d, "yyyy-MM-dd");
-  return format(new Date(), "yyyy-MM-dd");
-}
-
-function parseSchemeCode(scheme) {
-  const m = String(scheme || "").toUpperCase().match(/_(\d{2,4})$/);
-  if (!m) return null;
-  const total = parseInt(m[1].slice(0, -1), 10);
-  const advance = parseInt(m[1].slice(-1), 10);
-  const tenure = total - advance;
-  return tenure > 0 && tenure <= 36 ? { total, advance, tenure } : null;
-}
-
-function extractSchemeAndTenure(d) {
-  if (!d) return { scheme_name: "", tenure: "", advance_emi: null };
-
-  const raw = String(d.raw_text || "");
-  const strings = Object.values(d).filter(v => typeof v === "string");
-  const haystacks = [raw, ...strings, JSON.stringify(d)];
-
-  const candidates = [
-    raw.match(/Scheme\s*Name\s*:?\s*([A-Z0-9]+_\d{2,4})/i)?.[1],
-    d.scheme_name,
-    d.scheme,
-    ...haystacks.map(t => t.match(/\b([A-Z]+_\d{2,4})\b/i)?.[1]),
-  ];
-
-  for (const c of candidates) {
-    const scheme = String(c || "").trim().toUpperCase();
-    const parsed = parseSchemeCode(scheme);
-    if (parsed) {
-      return { scheme_name: scheme, tenure: parsed.tenure, advance_emi: parsed.advance };
-    }
-  }
-  return { scheme_name: String(d.scheme_name || ""), tenure: "", advance_emi: null };
-}
-
-function calculateAckoPlan(price) {
-  const p = parseFloat(price) || 0;
-  if (p >= 10000 && p <= 15000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 999 };
-  if (p > 15000 && p <= 20000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 1399 };
-  if (p > 20000 && p <= 25000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 1799 };
-  if (p > 25000 && p <= 30000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 2199 };
-  if (p > 30000 && p <= 35000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 2499 };
-  if (p > 35000 && p <= 50000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 3299 };
-  if (p > 50000 && p <= 70000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 4699 };
-  if (p > 70000 && p <= 100000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 6599 };
-  if (p > 100000 && p <= 120000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 8499 };
-  if (p > 120000 && p <= 140000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 9999 };
-  if (p > 140000 && p <= 160000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 11599 };
-  if (p > 160000 && p <= 180000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 13099 };
-  if (p > 180000 && p <= 200000) return { id: "acko_mobile", name: "ACKO ADLD MOBILE INSURANCE", amount: 14599 };
-  return null;
-}
-
-const AVAILABLE_ADDONS = [
-  { id: "one_assist", name: "ONE ASSIST HOME ASSURE", amount: 1099 },
-  { id: "anmol_xpress", name: "ANMOL XPRESS HEALTH", amount: 799 },
-  { id: "hdfc_suraksha", name: "HDFC LIFE JEEVAN SURAKSHA", amount: 745 },
-];
-
-const isCdapCode = (val) => /^CDAP\d+$/i.test((val || "").trim());
-const needsNameFill = (vendor) =>
-  !vendor?.vendor_name || isCdapCode(vendor.vendor_name) || vendor.vendor_name.trim() === "";
-const cleanCode = (str) => (str || "").toString().trim().toUpperCase().replace(/[\s\-_]/g, "");
+const EMPTY_FORM = () => ({
+  invoice_date: todayISO(),
+  delivery_order_number: "",
+  customer_name: "",
+  customer_mobile: "",
+  customer_address: "",
+  mode: "CHOLA",
+  product_description: "",
+  product_model: "",
+  imei_serial: "",
+  product_price: "",
+  scheme_name: "",
+  tenure: "",
+  loan_amount: "",
+  selected_addons: [],
+  insurance_eligible: true,
+});
 
 export default function GenerateInvoice() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef(null);
+
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [formExpanded, setFormExpanded] = useState(false);
+  const [loanDetailsOpen, setLoanDetailsOpen] = useState(false);
   const [extracting, setExtracting] = useState(false);
-  const [extracted, setExtracted] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState(null);
+  const [selectedDoFile, setSelectedDoFile] = useState(null);
+  const [archiveDoFile, setArchiveDoFile] = useState(false);
   const [fileUrl, setFileUrl] = useState("");
   const [matchedVendor, setMatchedVendor] = useState(null);
-  const [vendorError, setVendorError] = useState("");
-  const [extractedVendorName, setExtractedVendorName] = useState("");
-  const [extractedVendorAddress, setExtractedVendorAddress] = useState("");
-  const [vendorAutoUpdated, setVendorAutoUpdated] = useState(false);
+  const [vendorHint, setVendorHint] = useState("");
+  const [extractedVendorMeta, setExtractedVendorMeta] = useState({ name: "", address: "" });
 
-  const [form, setForm] = useState({
-    customer_name: "", customer_mobile: "", customer_address: "",
-    mode: "CHOLA", product_description: "", product_model: "",
-    imei_serial: "", product_price: "",
-    invoice_date: format(new Date(), "yyyy-MM-dd"),
-    delivery_order_number: "",
-    scheme_name: "",
-    tenure: "",
-    loan_amount: "",
-    selected_addons: [],
+  const { data: vendors = [], isLoading: loadingVendors } = useQuery({
+    queryKey: ["vendor-profiles", user?.id],
+    queryFn: () => VendorProfile.list(500),
+    enabled: !!user?.id,
+    staleTime: Infinity,
   });
 
   const { data: invoices = [] } = useQuery({
     queryKey: ["invoices", user?.id],
-    queryFn: () => Invoice.list(500),
+    queryFn: () => Invoice.list(10000),
     enabled: !!user?.id,
-  });
-
-  const { data: vendors = [], isLoading: loadingVendors } = useQuery({
-    queryKey: ["vendors", user?.id],
-    queryFn: () => VendorProfile.list(100),
-    enabled: !!user?.id,
+    staleTime: Infinity,
   });
 
   const createMutation = useMutation({
-    mutationFn: (data) => Invoice.create(data),
-    onSuccess: (result) => {
-      queryClient.invalidateQueries({ queryKey: ["invoices", user?.id] });
-      toast.success("Invoice generated successfully!");
-      // Successfully navigates to InvoiceView page instead of EMI calculator
-      navigate(`/invoice/${result.id}`, { replace: true });
+    mutationFn: async ({ payload, fileToArchive }) => {
+      let finalUrl = payload.delivery_order_url || "";
+      if (fileToArchive) {
+        const uploaded = await uploadFile(fileToArchive, "delivery-orders");
+        finalUrl = uploaded.file_url;
+      }
+      return Invoice.create({ ...payload, delivery_order_url: finalUrl });
+    },
+    onSuccess: (created) => {
+      patchInvoiceInCache(queryClient, created);
+      toast.success(`Invoice ${created.invoice_number} created!`);
+      navigate(`/invoice/${created.id}`);
     },
     onError: (err) => {
-      console.error("Invoice insert failed:", err);
-      toast.error(err?.message || "Could not save invoice");
+      toast.error(err?.message || "Failed to save invoice.");
     },
   });
 
-  const basePrice = parseFloat(form.product_price) || 0;
-  const calculatedAcko = calculateAckoPlan(basePrice);
+  const basePrice = toNumber(form.product_price, 0);
+  const gst = useMemo(() => splitGstInclusive(basePrice, 0.18), [basePrice]);
+  const calculatedAcko = useMemo(() => calculateAckoPlan(basePrice), [basePrice]);
 
-  const toggleAddon = (addonId) => {
-    setForm(prev => {
-      const exists = prev.selected_addons.includes(addonId);
+  const duplicateInvoice = useMemo(() => {
+    const imei = form.imei_serial.trim().toLowerCase();
+    if (imei.length < 5) return null;
+    return invoices.find((inv) => String(inv?.imei_serial || "").trim().toLowerCase() === imei) || null;
+  }, [form.imei_serial, invoices]);
+
+  const previewInvoiceNumber = useMemo(
+    () => getNextInvoiceNumber(invoices, form.invoice_date),
+    [invoices, form.invoice_date]
+  );
+
+  const selectedAddonItems = useMemo(
+    () => compileAddonsFromIds(form.selected_addons, basePrice),
+    [form.selected_addons, basePrice]
+  );
+  const addonsTotal = selectedAddonItems.reduce((s, a) => s + toNumber(a.amount, 0), 0);
+
+  const setField = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
+
+  const toggleAddon = (id) => {
+    setForm((prev) => {
+      const exists = prev.selected_addons.includes(id);
+      const nextIds = exists
+        ? prev.selected_addons.filter((x) => x !== id)
+        : [...prev.selected_addons, id];
       return {
         ...prev,
-        selected_addons: exists
-          ? prev.selected_addons.filter(id => id !== addonId)
-          : [...prev.selected_addons, addonId]
+        selected_addons: nextIds,
+        insurance_eligible: id === ACKO_ID ? !exists : prev.insurance_eligible,
       };
     });
   };
 
-  const patchVendorNameIfNeeded = async (vendor, nameFromPdf, addressFromPdf) => {
-    if (!vendor?.id) return;
-    const trimmedName = (nameFromPdf || "").trim();
-    const trimmedAddress = (addressFromPdf || "").trim();
-    const shouldUpdateName = needsNameFill(vendor) && trimmedName && !isCdapCode(trimmedName);
-    const shouldUpdateAddress = (!vendor.vendor_address || vendor.vendor_address.trim() === "") && trimmedAddress;
-
-    if (!shouldUpdateName && !shouldUpdateAddress) return;
-
-    const patch = {};
-    if (shouldUpdateName) patch.vendor_name = trimmedName;
-    if (shouldUpdateAddress) patch.vendor_address = trimmedAddress;
-
-    try {
-      await VendorProfile.update(vendor.id, patch);
-      queryClient.invalidateQueries({ queryKey: ["vendors"] });
-      queryClient.invalidateQueries({ queryKey: ["vendors", user?.id] });
-      setVendorAutoUpdated(true);
-      toast.success("Vendor auto-saved");
-    } catch (err) {
-      console.warn("Could not auto-update vendor record:", err);
-    }
+  const resetAll = () => {
+    setForm(EMPTY_FORM());
+    setFormExpanded(false);
+    setSelectedDoFile(null);
+    setArchiveDoFile(false);
+    setFileUrl("");
+    setUploadStatus(null);
+    setMatchedVendor(null);
+    setVendorHint("");
+    setExtractedVendorMeta({ name: "", address: "" });
+    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
+    if (e.target) e.target.value = "";
     if (!file) return;
 
-    setVendorError("");
-    setMatchedVendor(null);
-    setExtracted(false);
-    setExtractedVendorName("");
-    setExtractedVendorAddress("");
-    setVendorAutoUpdated(false);
+    setExtracting(true);
+    setUploadStatus(null);
 
     try {
-      setExtracting(true);
       const result = await extractDataFromFile(file);
-      setExtracting(false);
+      const d = result?.output || {};
 
-      setUploading(true);
-      const { file_url } = await uploadFile(file);
-      setFileUrl(file_url);
-      setUploading(false);
+      if (d.imei_serial) {
+        const dupe = invoices.find(
+          (inv) => String(inv?.imei_serial || "").trim().toLowerCase() === d.imei_serial.trim().toLowerCase()
+        );
+        if (dupe) {
+          toast.warning(`Duplicate IMEI detected (existing bill ${dupe.invoice_number}).`);
+        }
+      }
+
+      setSelectedDoFile(file);
+      setFileUrl("");
 
       if (result.status === "success" && result.output) {
-        const d = result.output;
-        let vendorList = vendors;
-        if (!vendorList || vendorList.length === 0) {
-          vendorList = await queryClient.ensureQueryData({
-            queryKey: ["vendors", user?.id],
-            queryFn: () => VendorProfile.list(100),
-          });
-        }
-
-        const targetCode = cleanCode(d.vendor_code);
-        let foundVendor = null;
-        if (targetCode && vendorList?.length > 0) {
-          foundVendor = vendorList.find(v => {
-            const addrCode = cleanCode(v.address);
-            const nameCode = cleanCode(v.vendor_name);
-            return addrCode === targetCode || nameCode === targetCode;
-          });
-        }
-
-        const pdfVendorName = d.vendor_name || "";
-        const pdfVendorAddress = d.vendor_address || "";
-        setExtractedVendorName(pdfVendorName);
-        setExtractedVendorAddress(pdfVendorAddress);
+        const code = String(d.vendor_code || "").trim().toUpperCase();
+        const foundVendor = code
+          ? vendors.find((v) => getVendorCode(v) === code)
+          : null;
 
         if (foundVendor) {
           setMatchedVendor(foundVendor);
-          setVendorError("");
-          await patchVendorNameIfNeeded(foundVendor, pdfVendorName, pdfVendorAddress);
-        } else {
+          setVendorHint("");
+        } else if (code) {
           setMatchedVendor(null);
-          setVendorError(`Code "${d.vendor_code || "N/A"}" not found in Settings.`);
+          setVendorHint(`Vendor code ${code} not found in Vendor Setup. Select a vendor manually below.`);
         }
 
-        if (d.imei_serial) {
-          const duplicate = invoices.find(inv => inv.imei_serial?.trim() === d.imei_serial.trim());
-          if (duplicate) {
-            toast.error(`Duplicate: Invoice ${duplicate.invoice_number} exists for IMEI ${d.imei_serial}`);
-            return;
-          }
-        }
+        const parsedTenure = parseSchemeCode(d.scheme_name) || "";
+        setExtractedVendorMeta({
+          name: String(d.vendor_name || "").trim(),
+          address: String(d.vendor_address || "").trim(),
+        });
 
-        const { scheme_name: extractedScheme, tenure: computedTenure } = extractSchemeAndTenure(d);
-
-        setForm(prev => ({
+        setForm((prev) => ({
           ...prev,
+          invoice_date: d.delivery_date ? parseDeliveryDate(d.delivery_date) : prev.invoice_date,
+          delivery_order_number: d.delivery_order_number || prev.delivery_order_number,
           customer_name: d.customer_name || prev.customer_name,
-          customer_mobile: d.customer_mobile || prev.customer_mobile,
+          customer_mobile: d.customer_mobile ? normalizeMobile(d.customer_mobile) : prev.customer_mobile,
           customer_address: d.customer_address || prev.customer_address,
-          product_description: d.manufacturer || d.category || prev.product_description,
+          product_description: [d.manufacturer, d.category].filter(Boolean).join(" ") || prev.product_description,
           product_model: d.model || prev.product_model,
           imei_serial: d.imei_serial || prev.imei_serial,
-          product_price: d.product_price ? String(d.product_price) : prev.product_price,
-          invoice_date: parseDeliveryDate(d.delivery_date),
-          delivery_order_number: d.delivery_order_number || prev.delivery_order_number,
-          scheme_name: extractedScheme,
-          tenure: computedTenure,
-          loan_amount: d.loan_amount ? String(d.loan_amount) : "",
-          selected_addons: [],
+          product_price: d.product_price != null ? String(d.product_price) : prev.product_price,
+          scheme_name: d.scheme_name || prev.scheme_name,
+          tenure: parsedTenure || prev.tenure,
+          loan_amount: d.loan_amount != null ? String(d.loan_amount) : prev.loan_amount,
         }));
-
-        setExtracted(true);
-        toast.success("Details extracted successfully!");
+        setUploadStatus({
+          type: "success",
+          message: "Delivery Order parsed successfully. Review highlighted fields before saving.",
+        });
+        setFormExpanded(true);
       } else {
-        toast.error("Extraction failed");
+        setUploadStatus({
+          type: "manual",
+          message: result.message || "File read. Please complete the invoice details manually.",
+        });
+        setFormExpanded(true);
       }
     } catch (err) {
-      toast.error("Upload failed: " + err.message);
+      console.error("DO upload/extract error:", err);
+      setUploadStatus({
+        type: "error",
+        message: err?.message || "Failed to process Delivery Order file.",
+      });
+    } finally {
+      setExtracting(false);
     }
-    setExtracting(false);
-    setUploading(false);
   };
 
-  const handleGenerate = () => {
-    if (!matchedVendor) { toast.error("Match vendor in Settings first"); return; }
-    if (!form.customer_name || !form.product_price) {
-      toast.error("Customer name and price are required");
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (!matchedVendor) {
+      toast.error("Please select a registered vendor profile.");
       return;
     }
-    if (!Number(form.tenure)) {
-      toast.error("Enter the tenure");
+    if (!form.customer_name.trim()) {
+      toast.error("Customer name is required.");
       return;
     }
-    if (!Number(form.loan_amount)) {
-      toast.error("Enter the Net Loan Amount from the delivery order");
+    if (basePrice <= 0) {
+      toast.error("Enter a valid positive Product Price.");
+      return;
+    }
+    const tenureNum = Math.round(toNumber(form.tenure, 0));
+    if (tenureNum < 0 || tenureNum > MAX_EMI_TENURE) {
+      toast.error(`Tenure must be between 0 and ${MAX_EMI_TENURE} months.`);
+      return;
+    }
+    const loanNum = toNumber(form.loan_amount, 0);
+    if (loanNum < 0) {
+      toast.error("Loan amount cannot be negative.");
       return;
     }
 
-    const price = parseFloat(form.product_price);
-    const rate = Math.round(price * 0.8475 * 100) / 100;
-    const cgst = Math.round(price * 0.0763 * 100) / 100;
-    const sgst = Math.round(price * 0.0763 * 100) / 100;
+    const compiledAddons = compileAddonsFromIds(form.selected_addons, basePrice);
+    const hasAcko = compiledAddons.some((a) => a.id === ACKO_ID);
     const invoiceNumber = getNextInvoiceNumber(invoices, form.invoice_date);
 
-    const selectedAddonsList = form.selected_addons.map(id => {
-      if (id === "acko_mobile" && calculatedAcko) return calculatedAcko;
-      return AVAILABLE_ADDONS.find(a => a.id === id);
-    }).filter(Boolean);
-
     createMutation.mutate({
-      invoice_number: invoiceNumber,
-      invoice_date: form.invoice_date,
-      vendor_id: matchedVendor.id,
-      vendor_name: extractedVendorName,
-      vendor_address: extractedVendorAddress,
-      vendor_gstin: matchedVendor.gstin,
-      vendor_stamp_url: matchedVendor.stamp_url || "",
-      customer_name: form.customer_name,
-      customer_mobile: form.customer_mobile,
-      customer_address: form.customer_address,
-      mode: form.mode,
-      product_description: form.product_description,
-      product_model: form.product_model,
-      imei_serial: form.imei_serial,
-      quantity: 1,
-      product_price: price,
-      rate, cgst, sgst,
-      grand_total: price,
-      delivery_order_url: fileUrl,
-      delivery_order_number: form.delivery_order_number,
-      scheme_name: form.scheme_name,
-      tenure: Number(form.tenure),
-      loan_amount: Number(form.loan_amount),
-      addons: selectedAddonsList,
+      payload: {
+        invoice_number: invoiceNumber,
+        invoice_date: form.invoice_date,
+        vendor_id: matchedVendor.id,
+        vendor_name: extractedVendorMeta.name || getVendorName(matchedVendor),
+        vendor_address: extractedVendorMeta.address || getVendorAddress(matchedVendor),
+        vendor_gstin: getVendorGstin(matchedVendor),
+        vendor_stamp_url: matchedVendor.stamp_url || "",
+        customer_name: form.customer_name.trim(),
+        customer_mobile: normalizeMobile(form.customer_mobile),
+        customer_address: form.customer_address.trim(),
+        mode: form.mode.trim() || "CHOLA",
+        product_description: form.product_description.trim(),
+        product_model: form.product_model.trim(),
+        imei_serial: form.imei_serial.trim(),
+        quantity: 1,
+        product_price: gst.grandTotal,
+        rate: gst.rate,
+        cgst: gst.cgst,
+        sgst: gst.sgst,
+        grand_total: gst.grandTotal,
+        delivery_order_url: fileUrl,
+        delivery_order_number: form.delivery_order_number.trim(),
+        scheme_name: form.scheme_name.trim().toUpperCase(),
+        tenure: tenureNum || null,
+        loan_amount: loanNum || null,
+        addons: compiledAddons,
+        insurance_eligible: hasAcko,
+      },
+      fileToArchive: archiveDoFile ? selectedDoFile : null,
     });
   };
 
-  const rate = Math.round(basePrice * 0.8475 * 100) / 100;
-  const cgst = Math.round(basePrice * 0.0763 * 100) / 100;
-  const sgst = Math.round(basePrice * 0.0763 * 100) / 100;
-  const noVendors = !loadingVendors && vendors.length === 0;
-
   return (
-    <div className="space-y-3 max-w-5xl mx-auto pb-6">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-border/60 pb-2">
-        <div>
-          <h1 className="text-base font-bold text-foreground leading-tight">Create Invoice</h1>
-        </div>
-        <Link to="/invoices">
-          <Button variant="ghost" size="sm" className="h-7 px-2.5 text-xs text-primary gap-1">
-            Ledger <ArrowRight className="w-3 h-3" />
-          </Button>
-        </Link>
-      </div>
-
-      {/* Warnings */}
-      {noVendors && (
-        <div className="p-2.5 rounded-lg bg-destructive/10 border border-destructive/20 flex items-center justify-between text-xs">
-          <div className="flex items-center gap-1.5 text-destructive">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span className="font-medium">No vendors found in profile settings.</span>
-          </div>
-          <Link to="/settings">
-            <Button size="sm" variant="destructive" className="h-6 px-2 text-[10px] font-semibold rounded">
-              Add Vendor
-            </Button>
-          </Link>
-        </div>
-      )}
-
-      {extracted && vendorError && (
-        <div className="p-2.5 rounded-lg bg-destructive/10 border border-destructive/20 flex items-center justify-between text-xs">
-          <div className="flex items-center gap-1.5 text-destructive min-w-0 pr-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span className="font-medium truncate">{vendorError}</span>
-          </div>
-          <Link to="/settings" className="shrink-0">
-            <Button size="sm" variant="outline" className="h-6 px-2 text-[10px] border-destructive text-destructive hover:bg-destructive hover:text-white rounded">
-              Settings
-            </Button>
-          </Link>
-        </div>
-      )}
-
-      {/* Two-Column Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-
-        {/* Left Column: DO Upload & Status (Span 4) */}
-        <div className="lg:col-span-4 space-y-3">
-          <Card className="rounded-xl border-border/80 shadow-none bg-card sticky top-3">
-            <CardContent className="p-3.5 space-y-3">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Delivery Order</h2>
-
-              <label className="cursor-pointer block">
-                <input
-                  type="file"
-                  accept=".pdf,.png,.jpg,.jpeg"
-                  className="hidden"
-                  onChange={handleFileUpload}
-                  disabled={uploading || extracting}
-                />
-                <div className="border-2 border-dashed border-border/80 rounded-lg p-4 text-center hover:border-primary/50 hover:bg-primary/5 transition-all">
-                  {uploading || extracting ? (
-                    <div className="flex flex-col items-center justify-center gap-2 py-4">
-                      <Loader2 className="w-5 h-5 text-primary animate-spin" />
-                      <p className="text-xs text-muted-foreground font-medium">
-                        {uploading ? "Uploading document..." : "Extracting DO data..."}
-                      </p>
-                    </div>
-                  ) : extracted ? (
-                    <div className="space-y-2 py-2">
-                      <div className="flex items-center justify-center text-emerald-600 gap-1.5">
-                        <CheckCircle2 className="w-5 h-5" />
-                        <span className="text-xs font-bold">DO Extracted Successfully</span>
-                      </div>
-                      <p className="text-[10px] text-muted-foreground underline">Click to upload a different file</p>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col items-center justify-center gap-2 py-4">
-                      <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary">
-                        <Upload className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <p className="text-xs font-semibold text-foreground">Upload Delivery Order</p>
-                        <p className="text-[10px] text-muted-foreground mt-0.5">PDF (Only Downloaded)</p>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </label>
-
-              {extracted && matchedVendor && (
-                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-400 space-y-1">
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
-                    <span className="font-bold text-xs font-mono uppercase">{(matchedVendor.address || "").toUpperCase()}</span>
-                  </div>
-                  {extractedVendorName && !isCdapCode(extractedVendorName) && (
-                    <p className="text-[11px] pl-5 truncate">Vendor: {extractedVendorName}</p>
-                  )}
-                  <p className="text-[10px] font-mono text-muted-foreground pl-5">GSTIN: {matchedVendor.gstin}</p>
-                  {vendorAutoUpdated && (
-                    <span className="text-[9px] text-primary block pl-5">Auto-updated in Settings</span>
-                  )}
-                </div>
+    <div className="space-y-3.5 animate-fade-up">
+      <PageHeader
+        title="Create Invoice"
+        badge={<Badge variant="default" className="font-mono">Next: {previewInvoiceNumber}</Badge>}
+        actions={
+          <>
+            <Button
+              type="button"
+              variant={formExpanded ? "outline" : "default"}
+              size="sm"
+              onClick={() => setFormExpanded((v) => !v)}
+            >
+              {formExpanded ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" /> Hide Form
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" /> Show Form
+                </>
               )}
-            </CardContent>
-          </Card>
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => setLoanDetailsOpen(true)}>
+              <FileText className="h-3.5 w-3.5" /> Loan Details
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={resetAll}>
+              <RotateCcw className="h-3.5 w-3.5" /> Reset Form
+            </Button>
+          </>
+        }
+      />
+
+      {!loadingVendors && vendors.length === 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3">
+          <div className="flex items-start gap-3">
+            <Store className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <p className="text-xs text-foreground">
+              <strong>No vendors configured.</strong> Add a dealer profile with GSTIN before creating invoices.
+            </p>
+          </div>
+          <Button asChild size="sm">
+            <Link to="/settings">Add Vendor</Link>
+          </Button>
+        </div>
+      )}
+
+      {/* Always visible: DO Upload gate */}
+      <SectionCard title="1. Delivery Order PDF">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+          <label
+            htmlFor="do-upload-input"
+            className="flex-1 flex items-center justify-center gap-3.5 rounded-2xl border-2 border-dashed border-primary/35 bg-primary/[0.04] px-5 py-7 cursor-pointer hover:border-primary/65 hover:bg-primary/[0.08] transition-all"
+          >
+            {extracting ? (
+              <>
+                <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                <span className="text-sm font-semibold text-primary">Reading Delivery Order…</span>
+              </>
+            ) : (
+              <>
+                <Upload className="h-5 w-5 text-primary shrink-0" />
+                <div className="text-left">
+                  <div className="text-sm font-bold text-foreground">Click to upload DO PDF or image</div>
+                  <div className="text-xs text-muted-foreground">PDF, JPG, PNG, WebP</div>
+                </div>
+              </>
+            )}
+          </label>
+          <input
+            ref={fileInputRef}
+            id="do-upload-input"
+            type="file"
+            accept=".pdf,.png,.jpg,.jpeg,.webp"
+            onChange={handleFileUpload}
+            className="sr-only"
+          />
         </div>
 
-        {/* Right Column: Form Editor & Add-ons (Span 8) */}
-        <div className="lg:col-span-8">
-          {extracted ? (
-            <Card className="rounded-xl border-border/80 shadow-none bg-card">
-              <CardContent className="p-4 space-y-3.5">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Invoice & Customer Details</h2>
+        {uploadStatus && (
+          <div
+            className={`mt-3 flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs ${
+              uploadStatus.type === "success"
+                ? "border-success/30 bg-success/10 text-success"
+                : uploadStatus.type === "manual"
+                ? "border-warning/30 bg-warning/10 text-amber-700 dark:text-amber-300"
+                : "border-destructive/30 bg-destructive/10 text-destructive"
+            }`}
+          >
+            {uploadStatus.type === "success" ? (
+              <FileCheck2 className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            )}
+            <span>{uploadStatus.message}</span>
+          </div>
+        )}
+      </SectionCard>
 
-                <div className="space-y-2.5">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Customer Name *</label>
-                      <input
-                        value={form.customer_name}
-                        onChange={e => setForm(p => ({ ...p, customer_name: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Mobile No.</label>
-                      <input
-                        value={form.customer_mobile}
-                        onChange={e => setForm(p => ({ ...p, customer_mobile: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary font-mono"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Customer Address</label>
-                    <input
-                      value={form.customer_address}
-                      onChange={e => setForm(p => ({ ...p, customer_address: e.target.value }))}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2.5">
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Mode</label>
-                      <input
-                        value={form.mode}
-                        onChange={e => setForm(p => ({ ...p, mode: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary uppercase font-medium"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Invoice Date</label>
-                      <input
-                        type="date"
-                        value={form.invoice_date}
-                        onChange={e => setForm(p => ({ ...p, invoice_date: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Price (₹) *</label>
-                      <input
-                        type="number"
-                        value={form.product_price}
-                        onChange={e => setForm(p => ({ ...p, product_price: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-bold outline-none focus:border-primary text-primary"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Product Category / Desc</label>
-                      <input
-                        value={form.product_description}
-                        onChange={e => setForm(p => ({ ...p, product_description: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Model</label>
-                      <input
-                        value={form.product_model}
-                        onChange={e => setForm(p => ({ ...p, product_model: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-primary"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">IMEI / Serial</label>
-                      <input
-                        value={form.imei_serial}
-                        onChange={e => setForm(p => ({ ...p, imei_serial: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono outline-none focus:border-primary"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">App ID / DO No.</label>
-                      <input
-                        value={form.delivery_order_number}
-                        onChange={e => setForm(p => ({ ...p, delivery_order_number: e.target.value }))}
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono outline-none focus:border-primary"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Scheme / Tenure</label>
-                      <div className="flex gap-1.5">
-                        <input
-                          value={form.scheme_name}
-                          onChange={e => {
-                            const val = e.target.value.toUpperCase();
-                            const parsed = parseSchemeCode(val);
-                            setForm(p => ({
-                              ...p,
-                              scheme_name: val,
-                              tenure: parsed ? parsed.tenure : p.tenure,
-                            }));
-                          }}
-                          placeholder="e.g. VIVO_81"
-                          className="w-2/3 rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono outline-none focus:border-primary"
-                        />
-                        <input
-                          type="number"
-                          min="1"
-                          max="60"
-                          value={form.tenure}
-                          onChange={e => setForm(p => ({ ...p, tenure: e.target.value }))}
-                          title="Tenure (Months)"
-                          className={`w-1/3 rounded-md border bg-background px-2 py-1.5 text-xs font-mono font-bold text-center outline-none focus:border-primary text-primary ${
-                            !Number(form.tenure) ? "border-destructive" : "border-border"
-                          }`}
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Net Loan Amount (from the delivery order) */}
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Net Loan Amount (₹) *</label>
-                    <input
-                      type="number"
-                      value={form.loan_amount}
-                      onChange={e => setForm(p => ({ ...p, loan_amount: e.target.value }))}
-                      className={`w-full rounded-md border bg-background px-2.5 py-1.5 text-xs font-mono outline-none focus:border-primary ${
-                        !Number(form.loan_amount) ? "border-destructive" : "border-border"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                {/* Add-ons & Insurance Selection Section */}
-                <div className="pt-3 border-t border-border/60 space-y-2.5">
-                  <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block">
-                    Add-ons & Insurance Selection (Unchecked by default)
-                  </label>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {/* Auto-detected Acko Insurance */}
-                    <div
-                      onClick={() => calculatedAcko && toggleAddon("acko_mobile")}
-                      className={`p-2.5 rounded-lg border flex items-center justify-between text-xs cursor-pointer transition-all ${
-                        form.selected_addons.includes("acko_mobile")
-                          ? 'bg-primary/10 border-primary/50 text-foreground font-medium'
-                          : 'bg-background border-border/80 text-muted-foreground hover:border-border'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={form.selected_addons.includes("acko_mobile")}
-                          onChange={() => {}}
-                          disabled={!calculatedAcko}
-                          className="rounded border-border accent-primary cursor-pointer"
-                        />
-                        <div className="truncate">
-                          <p className="font-semibold text-xs truncate">ACKO ADLD MOBILE INSURANCE</p>
-                          <p className="text-[9px] text-muted-foreground">
-                            {calculatedAcko ? `Auto bracket amount` : 'Out of range'}
-                          </p>
-                        </div>
-                      </div>
-                      <span className="font-bold text-xs shrink-0">
-                        {calculatedAcko ? `₹${calculatedAcko.amount.toLocaleString("en-IN")}` : '—'}
-                      </span>
-                    </div>
-
-                    {/* Manual Add-ons */}
-                    {AVAILABLE_ADDONS.map(addon => {
-                      const isChecked = form.selected_addons.includes(addon.id);
+      {formExpanded && (
+        <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Form Column */}
+          <div className="lg:col-span-8 space-y-5">
+            {/* Step 2: Vendor Selection */}
+            <SectionCard title="2. Dealer / Vendor Profile">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2 space-y-1.5">
+                  <Label htmlFor="vendor-select">Vendor *</Label>
+                  <select
+                    id="vendor-select"
+                    value={matchedVendor?.id || ""}
+                    onChange={(e) => {
+                      const found = vendors.find((v) => v.id === e.target.value) || null;
+                      setMatchedVendor(found);
+                      setVendorHint("");
+                    }}
+                    className="flex h-10 w-full rounded-xl border border-input/90 bg-card/85 px-3.5 text-sm text-foreground shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 focus-visible:border-primary"
+                    required
+                  >
+                    <option value="">Select vendor profile…</option>
+                    {vendors.map((v) => {
+                      const code = getVendorCode(v);
                       return (
-                        <div
-                          key={addon.id}
-                          onClick={() => toggleAddon(addon.id)}
-                          className={`p-2.5 rounded-lg border flex items-center justify-between text-xs cursor-pointer transition-all ${
-                            isChecked
-                              ? 'bg-primary/10 border-primary/50 text-foreground font-medium'
-                              : 'bg-background border-border/80 text-muted-foreground hover:border-border'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={() => {}}
-                              className="rounded border-border accent-primary cursor-pointer"
-                            />
-                            <span className="truncate text-xs">{addon.name}</span>
-                          </div>
-                          <span className="font-semibold text-xs shrink-0">₹{addon.amount.toLocaleString("en-IN")}</span>
-                        </div>
+                        <option key={v.id} value={v.id}>
+                          {code ? `[${code}] ` : ""}{getVendorName(v)} — {getVendorGstin(v)}
+                        </option>
                       );
                     })}
+                  </select>
+                  {vendorHint && (
+                    <p className="text-xs text-amber-600 dark:text-amber-400">{vendorHint}</p>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="inv-date">Invoice Date *</Label>
+                  <Input
+                    id="inv-date"
+                    type="date"
+                    value={form.invoice_date}
+                    onChange={(e) => setField("invoice_date", e.target.value)}
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="do-number">Application / DO Number</Label>
+                  <Input
+                    id="do-number"
+                    value={form.delivery_order_number}
+                    onChange={(e) => setField("delivery_order_number", e.target.value.toUpperCase())}
+                    placeholder="CDAP000127B0123456"
+                    className="font-mono"
+                  />
+                </div>
+              </div>
+            </SectionCard>
+
+            {/* Step 3: Customer & Product */}
+            <SectionCard title="3. Customer & Product Details">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="cust-name">Customer Name *</Label>
+                  <Input
+                    id="cust-name"
+                    value={form.customer_name}
+                    onChange={(e) => setField("customer_name", e.target.value)}
+                    placeholder="Full name"
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="cust-mobile">Mobile Number</Label>
+                  <Input
+                    id="cust-mobile"
+                    inputMode="tel"
+                    value={form.customer_mobile}
+                    onChange={(e) => setField("customer_mobile", e.target.value.replace(/\D/g, "").slice(0, 12))}
+                    placeholder="10-digit mobile"
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 space-y-1.5">
+                  <Label htmlFor="cust-addr">Customer Address</Label>
+                  <Input
+                    id="cust-addr"
+                    value={form.customer_address}
+                    onChange={(e) => setField("customer_address", e.target.value)}
+                    placeholder="House/Street, Village/City, Pincode"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="prod-desc">Brand / Category</Label>
+                  <Input
+                    id="prod-desc"
+                    value={form.product_description}
+                    onChange={(e) => setField("product_description", e.target.value)}
+                    placeholder="e.g. VIVO SMARTPHONE or LG TV"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="prod-model">Model Name</Label>
+                  <Input
+                    id="prod-model"
+                    value={form.product_model}
+                    onChange={(e) => setField("product_model", e.target.value)}
+                    placeholder="e.g. V40 Pro 5G (8/256)"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <Label htmlFor="imei-input">IMEI / Serial Number</Label>
+                    {duplicateInvoice && (
+                      <Badge variant="warning">
+                        Duplicate of {duplicateInvoice.invoice_number}
+                      </Badge>
+                    )}
+                  </div>
+                  <Input
+                    id="imei-input"
+                    value={form.imei_serial}
+                    onChange={(e) => setField("imei_serial", e.target.value)}
+                    placeholder="15-digit IMEI or serial number"
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 space-y-1.5">
+                  <Label htmlFor="prod-price">Product Price (Incl. 18% GST) *</Label>
+                  <Input
+                    id="prod-price"
+                    type="number"
+                    step="0.01"
+                    min="1"
+                    inputMode="decimal"
+                    value={form.product_price}
+                    onChange={(e) => setField("product_price", e.target.value)}
+                    placeholder="e.g. 20000"
+                    className="font-mono"
+                    required
+                  />
+                </div>
+              </div>
+            </SectionCard>
+
+            {/* Step 4: Optional Add-ons */}
+            <SectionCard title="4. Optional Add-on Plans">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label
+                  className={`flex items-start gap-3 rounded-xl border p-3.5 transition-colors cursor-pointer ${
+                    form.selected_addons.includes(ACKO_ID)
+                      ? "border-primary bg-primary/5"
+                      : "border-border bg-card hover:bg-muted/40"
+                  } ${!calculatedAcko ? "opacity-60 cursor-not-allowed" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!calculatedAcko}
+                    checked={Boolean(calculatedAcko && form.selected_addons.includes(ACKO_ID))}
+                    onChange={() => toggleAddon(ACKO_ID)}
+                    className="mt-1 h-4 w-4 rounded accent-primary"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-foreground">ACKO ADLD Mobile Insurance</span>
+                      <span className="text-xs font-bold font-mono text-primary">
+                        {calculatedAcko ? formatINR2(calculatedAcko.amount) : "N/A"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      {calculatedAcko ? "Auto-priced from product cost (₹10K–₹2L eligible)." : ""}
+                    </p>
+                  </div>
+                </label>
+
+                {AVAILABLE_ADDONS.map((addon) => {
+                  const checked = form.selected_addons.includes(addon.id);
+                  return (
+                    <label
+                      key={addon.id}
+                      className={`flex items-start gap-3 rounded-xl border p-3.5 transition-colors cursor-pointer ${
+                        checked ? "border-primary bg-primary/5" : "border-border bg-card hover:bg-muted/40"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleAddon(addon.id)}
+                        className="mt-1 h-4 w-4 rounded accent-primary"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-foreground">{addon.name}</span>
+                          <span className="text-xs font-bold font-mono text-primary">
+                            {formatINR2(addon.amount)}
+                          </span>
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </SectionCard>
+          </div>
+
+          {/* Sticky Live Invoice & Tax Summary Sidebar */}
+          <aside className="lg:col-span-4 lg:sticky lg:top-20 space-y-4">
+            <div className="rounded-2xl surface-card shadow-elevated overflow-hidden">
+              <div className="hero-sapphire px-5 py-4 flex items-center justify-between">
+                <div className="relative">
+                  <p className="eyebrow text-sky-200">Live Tax Preview</p>
+                  <p className="text-xl font-extrabold font-mono tracking-tight text-white mt-0.5">
+                    {previewInvoiceNumber}
+                  </p>
+                </div>
+                <span className="relative flex h-10 w-10 items-center justify-center rounded-xl bg-white/15 border border-white/20 text-sky-200">
+                  <Receipt className="h-5 w-5" />
+                </span>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                <div className="space-y-1">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Dealer</p>
+                  <p className="font-bold text-foreground">
+                    {matchedVendor ? getVendorName(matchedVendor) : "Not selected"}
+                  </p>
+                  {matchedVendor && (
+                    <p className="font-mono text-[11px] text-muted-foreground">
+                      GSTIN: {getVendorGstin(matchedVendor)}
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-1 border-t border-border/70 pt-3">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Customer</p>
+                  <p className="font-bold text-foreground">{form.customer_name || "—"}</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    {form.product_model || form.product_description || "No product entered"}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-border/70 bg-muted/40 p-3.5 space-y-2 font-mono">
+                  <div className="flex justify-between">
+                    <span className="font-sans text-muted-foreground">Taxable Base</span>
+                    <span className="font-semibold text-foreground">{formatINR2(gst.rate)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-sans text-muted-foreground">CGST (9%)</span>
+                    <span className="font-semibold text-foreground">{formatINR2(gst.cgst)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-sans text-muted-foreground">SGST (9%)</span>
+                    <span className="font-semibold text-foreground">{formatINR2(gst.sgst)}</span>
+                  </div>
+                  <div className="flex justify-between border-t border-border pt-2 text-sm font-extrabold">
+                    <span className="font-sans text-foreground">Grand Total</span>
+                    <span className="text-primary">{formatINR2(gst.grandTotal)}</span>
                   </div>
                 </div>
 
-                {/* Calculations Preview */}
-                {basePrice > 0 && (
-                  <div className="p-2.5 rounded-lg bg-muted/30 border border-border/50 text-xs">
-                    <div className="grid grid-cols-4 gap-2 text-center">
-                      <div>
-                        <span className="text-[9px] text-muted-foreground block">Rate</span>
-                        <span className="font-semibold text-foreground">₹{rate.toLocaleString("en-IN")}</span>
+                {selectedAddonItems.length > 0 && (
+                  <div className="border-t border-border/70 pt-3 space-y-1.5">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
+                      <ShieldCheck className="h-3.5 w-3.5 text-success" /> Add-ons ({selectedAddonItems.length})
+                    </p>
+                    {selectedAddonItems.map((a) => (
+                      <div key={a.id} className="flex justify-between text-[11px]">
+                        <span className="truncate pr-2">{a.name}</span>
+                        <span className="font-mono font-bold shrink-0">{formatINR2(a.amount)}</span>
                       </div>
-                      <div>
-                        <span className="text-[9px] text-muted-foreground block">CGST</span>
-                        <span className="font-semibold text-foreground">₹{cgst.toLocaleString("en-IN")}</span>
-                      </div>
-                      <div>
-                        <span className="text-[9px] text-muted-foreground block">SGST</span>
-                        <span className="font-semibold text-foreground">₹{sgst.toLocaleString("en-IN")}</span>
-                      </div>
-                      <div>
-                        <span className="text-[9px] text-muted-foreground block">Total</span>
-                        <span className="font-black text-primary">₹{basePrice.toLocaleString("en-IN")}</span>
-                      </div>
+                    ))}
+                    <div className="flex justify-between pt-1.5 border-t border-dashed border-border font-bold">
+                      <span>Add-ons Total</span>
+                      <span className="font-mono text-success">{formatINR2(addonsTotal)}</span>
                     </div>
                   </div>
                 )}
 
-                {/* Actions */}
-                <div className="pt-2 flex items-center justify-end gap-2">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setExtracted(false)}
-                    className="h-8 px-3 text-xs"
-                  >
-                    Reset
-                  </Button>
-                  <Button
-                    onClick={handleGenerate}
-                    disabled={createMutation.isPending}
-                    size="sm"
-                    className="h-8 px-4 text-xs font-semibold gap-1.5 rounded-lg shadow-none"
-                  >
-                    {createMutation.isPending ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <FileText className="w-3.5 h-3.5" />
-                    )}
-                    <span>Generate Invoice</span>
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          ) : (
-            <Card className="flex items-center justify-center p-8 border-dashed">
-              <CardContent className="text-center space-y-2">
-                <p className="text-[11px] text-muted-foreground max-w-xs mx-auto">
-                  Upload DO to fetch details. If the DO is not in the expected format, you can manually fill in the details below after uploading.
-                </p>
-              </CardContent>
-            </Card>
-          )}
-        </div>
+                <Button
+                  type="submit"
+                  size="lg"
+                  disabled={createMutation.isPending || vendors.length === 0}
+                  className="w-full"
+                >
+                  {createMutation.isPending ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" /> Saving Invoice…
+                    </>
+                  ) : (
+                    <>
+                      <span>Generate Invoice</span>
+                      <ArrowRight className="h-4 w-4" />
+                    </>
+                  )}
+                </Button>
+              </div>
+            </div>
+          </aside>
+        </form>
+      )}
 
-      </div>
+      {/* Loan Details Dialog */}
+      <Dialog open={loanDetailsOpen} onOpenChange={setLoanDetailsOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Loan Details</DialogTitle>
+            <DialogDescription>
+              Finance scheme, net loan amount, tenure, and DO archiving preferences.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 py-1">
+            <div className="space-y-1.5">
+              <Label htmlFor="loan-amt">Net Loan Amount (₹)</Label>
+              <Input
+                id="loan-amt"
+                type="number"
+                step="0.01"
+                min="0"
+                inputMode="decimal"
+                value={form.loan_amount}
+                onChange={(e) => setField("loan_amount", e.target.value)}
+                placeholder="From DO Net Loan"
+                className="font-mono"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="scheme-name">Scheme Name</Label>
+              <Input
+                id="scheme-name"
+                value={form.scheme_name}
+                onChange={(e) => {
+                  const val = e.target.value.toUpperCase();
+                  const autoTenure = parseSchemeCode(val);
+                  setForm((prev) => ({
+                    ...prev,
+                    scheme_name: val,
+                    tenure: autoTenure || prev.tenure,
+                  }));
+                }}
+                placeholder="e.g. VIVO_81 or 12_4"
+                className="font-mono"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="tenure">Tenure (Months, 1–{MAX_EMI_TENURE})</Label>
+              <Input
+                id="tenure"
+                type="number"
+                step="1"
+                min="0"
+                max={MAX_EMI_TENURE}
+                inputMode="numeric"
+                value={form.tenure}
+                onChange={(e) => setField("tenure", e.target.value)}
+                placeholder="e.g. 8, 10, 12"
+                className="font-mono"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="finance-mode">Finance Mode</Label>
+              <Input
+                id="finance-mode"
+                value={form.mode}
+                onChange={(e) => setField("mode", e.target.value.toUpperCase())}
+                placeholder="CHOLA"
+                className="font-mono"
+              />
+            </div>
+
+            {selectedDoFile && (
+              <label className="sm:col-span-2 flex items-center gap-2.5 rounded-xl border border-border bg-muted/40 px-3 py-2.5 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={archiveDoFile}
+                  onChange={(e) => setArchiveDoFile(e.target.checked)}
+                  className="h-4 w-4 accent-primary"
+                />
+                <span>
+                  Archive <strong>{selectedDoFile.name}</strong> to storage on save (uses extra storage)
+                </span>
+              </label>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" onClick={() => setLoanDetailsOpen(false)}>
+              Done
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
