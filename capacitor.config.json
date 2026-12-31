@@ -10,6 +10,11 @@
       "scopes": ["profile", "email"],
       "serverClientId": "54020713640-1an1acs3hpnl79747u0uldu7m2f0aq4m.apps.googleusercontent.com",
       "forceCodeForRefreshToken": true
+    },
+    "StatusBar": {
+      "overlaysWebView": true,
+      "style": "DARK",
+      "backgroundColor": "#070B14"
     }
   }
 }
