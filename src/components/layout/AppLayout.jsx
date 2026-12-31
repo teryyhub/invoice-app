@@ -1,8 +1,11 @@
 // src/components/layout/AppLayout.jsx
 // Executive Fintech Floating Shell: frosted inset sidebar, glass command header,
-// floating mobile bottom dock with elevated + action, and strict 2FA gate.
+// floating mobile bottom dock with elevated + action, strict 2FA gate,
+// and dynamic Capacitor StatusBar theme sync (single safe-area inset, no top gap).
 import { useState, useEffect, useMemo } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Capacitor } from "@capacitor/core";
+import { StatusBar, Style } from "@capacitor/status-bar";
 import {
   LayoutDashboard,
   FilePlus2,
@@ -131,6 +134,42 @@ export default function AppLayout({ children }) {
       window.removeEventListener("keydown", onKey);
     };
   }, [drawerOpen]);
+
+  // Dynamically sync browser theme-color & native Capacitor StatusBar with .dark class
+  useEffect(() => {
+    const applyStatusBarTheme = () => {
+      const isDark = document.documentElement.classList.contains("dark");
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) {
+        meta.setAttribute("content", isDark ? "#070B14" : "#1456D9");
+      }
+
+      if (!Capacitor.isNativePlatform()) return;
+
+      void (async () => {
+        try {
+          // overlay: true prevents double-padding with CSS pt-safe (env(safe-area-inset-top))
+          await StatusBar.setOverlaysWebView({ overlay: true });
+          await StatusBar.setStyle({ style: isDark ? Style.Dark : Style.Light });
+          if (Capacitor.getPlatform() === "android") {
+            await StatusBar.setBackgroundColor({
+              color: isDark ? "#070B14" : "#F4F7FC",
+            });
+          }
+        } catch (err) {
+          console.warn("StatusBar sync skipped:", err);
+        }
+      })();
+    };
+
+    applyStatusBarTheme();
+    const observer = new MutationObserver(applyStatusBarTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => observer.disconnect();
+  }, []);
 
   const groups = useMemo(() => {
     if (!isAdmin) return NAV_GROUPS;
@@ -309,10 +348,10 @@ export default function AppLayout({ children }) {
         )}
       >
         {/* Floating Top Command Bar */}
-        <header className="sticky top-0 z-20 px-2.5 sm:px-4 pt-2 pt-safe">
+        <header className="sticky top-0 z-20 px-2.5 sm:px-4 pt-safe">
           <div
             className={cn(
-              "mx-auto flex h-11 max-w-[1400px] items-center justify-between gap-2 rounded-xl surface-glass px-3 sm:px-4 transition-shadow",
+              "mx-auto mt-1.5 flex h-11 max-w-[1400px] items-center justify-between gap-2 rounded-xl surface-glass px-3 sm:px-4 transition-shadow",
               scrolled && "shadow-card"
             )}
           >

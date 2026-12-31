@@ -40,6 +40,12 @@
     --ring: 218 88% 46%;
     --radius: 0.625rem;
 
+    /* Safe-area inset tokens */
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+
     /* Layered ambient elevation + top specular rim */
     --shadow-soft: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px -10px rgba(15, 23, 42, 0.07);
     --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 3px rgba(15, 23, 42, 0.05), 0 14px 32px -14px rgba(15, 23, 42, 0.11);
@@ -90,10 +96,15 @@
   }
 
   html,
-  body {
+  body,
+  #root {
     @apply bg-background text-foreground antialiased font-sans;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-tap-highlight-color: transparent;
+    margin: 0;
+    padding: 0;
+    min-height: 100dvh;
+    overflow-x: hidden;
   }
 
   ::selection {
@@ -203,16 +214,19 @@ body::before {
     font-variant-numeric: tabular-nums;
   }
   .pt-safe {
-    padding-top: env(safe-area-inset-top, 0px);
+    padding-top: var(--safe-top);
   }
   .pb-safe {
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: var(--safe-bottom);
   }
   .pl-safe {
-    padding-left: env(safe-area-inset-left, 0px);
+    padding-left: var(--safe-left);
   }
   .pr-safe {
-    padding-right: env(safe-area-inset-right, 0px);
+    padding-right: var(--safe-right);
+  }
+  .top-safe {
+    top: var(--safe-top);
   }
   .telugu-text {
     font-family: "Anek Telugu", "Plus Jakarta Sans", sans-serif;
