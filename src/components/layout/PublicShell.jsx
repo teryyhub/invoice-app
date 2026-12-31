@@ -20,53 +20,7 @@ export default function PublicShell({ children }) {
 
   return (
     <div className="min-h-dvh flex flex-col bg-transparent text-foreground">
-      <header className="sticky top-0 z-40 px-2.5 sm:px-4 pt-2 pt-safe">
-        <div className="mx-auto flex h-11 max-w-7xl items-center justify-between gap-2 rounded-xl surface-glass px-3 sm:px-4">
-          <Link
-            to="/"
-            className="shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg"
-          >
-            <BrandLogo showSub size="sm" />
-          </Link>
-
-          <nav
-            className="hidden md:flex items-center gap-1 rounded-xl border border-border/60 bg-muted/50 p-1"
-            aria-label="Public navigation"
-          >
-            {PUBLIC_LINKS.map((item) => {
-              const Icon = item.icon;
-              const active = pathname === item.to;
-              return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all",
-                    active
-                      ? "bg-card text-primary shadow-soft border border-border/60"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <ThemeToggle />
-            <Button asChild size="sm" className="h-9 px-4">
-              <Link to="/login">
-                <LogIn className="h-3.5 w-3.5" />
-                <span>Sign In</span>
-              </Link>
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      <main className="flex-1 w-full mx-auto max-w-7xl px-3 py-3.5 sm:px-4 sm:py-4">
+<main className="flex-1 w-full mx-auto max-w-7xl px-3 py-3.5 sm:px-4 sm:py-4">
         {content}
       </main>
 

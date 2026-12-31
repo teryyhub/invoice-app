@@ -75,30 +75,7 @@ export default function HomePage() {
   return (
     <div className="min-h-dvh flex flex-col bg-transparent text-foreground pb-safe">
       {/* Floating Frosted Header */}
-      <header className="sticky top-0 z-30 px-3 sm:px-6 pt-3 pt-safe">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between rounded-2xl surface-glass px-3.5 sm:px-5">
-          <BrandLogo showSub />
-          <div className="flex items-center gap-2">
-            <Button asChild variant="ghost" size="sm" className="hidden sm:inline-flex">
-              <Link to="/emi-calculator">EMI Calc</Link>
-            </Button>
-            <Button asChild variant="ghost" size="sm" className="hidden sm:inline-flex">
-              <Link to="/incentive-calculator">Incentives</Link>
-            </Button>
-            <Button asChild variant="ghost" size="sm" className="hidden md:inline-flex">
-              <Link to="/help">Help</Link>
-            </Button>
-            <ThemeToggle />
-            <Button asChild size="sm" className="px-4">
-              <Link to="/login">
-                <LogIn className="h-3.5 w-3.5" /> Sign In
-              </Link>
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      <main className="flex-1">
+<main className="flex-1">
         {/* Hero with Subtle Architectural Dot Grid */}
         <section className="relative overflow-hidden">
           <div aria-hidden="true" className="pointer-events-none absolute inset-0 dot-grid opacity-55 [mask-image:radial-gradient(ellipse_at_center,black_45%,transparent_80%)]" />
