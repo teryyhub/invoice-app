@@ -58,9 +58,10 @@ export const CustomerPortalUser = {
     }
     if (!data) return null;
     const row = Array.isArray(data) ? data[0] : data;
-    if (!row || !row.id) return null;
+    const portalId = row?.portal_user_id ?? row?.id;
+    if (!row || row.ok === false || !portalId) return null;
     return {
-      id: row.id,
+      id: portalId,
       login_id: row.login_id || String(login_id || "").trim(),
       label: row.label || row.vendor_name || "Portal User",
       vendor_id: row.vendor_id || null,
